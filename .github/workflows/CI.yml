@@ -11,6 +11,9 @@ concurrency:
   # Cancel intermediate builds: only if it is a pull request build.
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ startsWith(github.ref, 'refs/pull/') }}
+env:
+  # Branch of the sibling packages that Project.toml's [sources] point at.
+  SIBLING_REF: integration
 jobs:
   test:
     name: Julia ${{ matrix.version }} - ${{ matrix.os }} - ${{ matrix.arch }}
@@ -23,19 +26,35 @@ jobs:
       fail-fast: false
       matrix:
         version:
-          - '1.11'
-          - '1.6'
-          - 'pre'
+          - '1.12.6' # the version on the cluster, shared by all four packages
         os:
           - ubuntu-latest
         arch:
           - x64
     steps:
+      # [sources] uses relative paths (../SegregatedVMSSolver.jl, ../AirfoilTools),
+      # so the siblings are checked out next to this repository.
       - uses: actions/checkout@v4
+        with:
+          path: VMSAdjoint
+      - uses: actions/checkout@v4
+        with:
+          repository: carlodev/SegregatedVMSSolver.jl
+          ref: ${{ env.SIBLING_REF }}
+          path: SegregatedVMSSolver.jl
+      - uses: actions/checkout@v4
+        with:
+          repository: carlodev/AirfoilTools.jl
+          ref: ${{ env.SIBLING_REF }}
+          path: AirfoilTools
       - uses: julia-actions/setup-julia@v2
         with:
           version: ${{ matrix.version }}
           arch: ${{ matrix.arch }}
       - uses: julia-actions/cache@v2
       - uses: julia-actions/julia-buildpkg@v1
+        with:
+          project: VMSAdjoint
       - uses: julia-actions/julia-runtest@v1
+        with:
+          project: VMSAdjoint

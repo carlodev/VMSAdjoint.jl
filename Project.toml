@@ -1,8 +1,8 @@
 name = "VMSAdjoint"
 uuid = "ba4988d2-6921-40e1-be8e-a232a9d549c8"
 license = "GPL-3.0"
-authors = ["carlo"]
 version = "1.0.0-DEV"
+authors = ["carlo"]
 
 [deps]
 AirfoilTools = "ff2b20dc-dff8-4614-a827-c2b59f7d9fcf"
@@ -36,6 +36,10 @@ gmsh_jll = "630162c2-fc9b-58b3-9910-8442a8a132e6"
 CUDA = "052768ef-5323-5732-b1bb-66c8b64840ba"
 CUDSS = "45b445bb-4962-46a0-9369-b4df9d0f772e"
 
+[sources]
+AirfoilTools = {path = "../AirfoilTools"}
+SegregatedVMSSolver = {path = "../SegregatedVMSSolver.jl"}
+
 [extensions]
 VMSAdjointCUDSSExt = ["CUDA", "CUDSS"]
 
@@ -67,6 +71,7 @@ SegregatedVMSSolver = "^3.0.1"
 Statistics = "^1.11.1"
 Trapz = "^2.0.3"
 gmsh_jll = "=4.13.1"
+julia = "1.12"
 
 [extras]
 SparseArrays = "2f01184e-e22b-5df5-ae63-d93ebab69eaf"
