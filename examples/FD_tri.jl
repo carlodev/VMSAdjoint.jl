@@ -35,8 +35,8 @@ rbfd   = RBFDesign(rbfg, ap0)
 sprob     = StabilizedProblem(VMS(2))
 physicalp = PhysicalParameters(Re = 1000, u_in = [1.0, 0.0])
 timep     = TimeParameters(dt = 0.05, tF = 10.0, time_window = (8.0, 10.0))
-solverp   = SolverParameters(θ = 1.0, M = 1, matrix_freq_update = 4)
-exportp   = ExportParameters(printinitial = true, printmodel = true,
+solverp   = SolverParameters(θ = 1.0, matrix_freq_update = 4)
+exportp   = ExportParameters(vtu_interval = 1, printinitial = true, printmodel = true,
                              name_tags = ["airfoil"], fieldexport = [["uh", "ph", "friction"]])
 
 # Solve mode: (primal, adjoint).

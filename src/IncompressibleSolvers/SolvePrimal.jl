@@ -279,7 +279,7 @@ function solve_inc_primal_unsteady(am::AirfoilModel, simcase::Airfoil, filename,
     (; t0, tF, dt, time_window) = time_params(simcase)
     (; θ) = solver_params(simcase)
     (; u_in) = physical_params(simcase)
-    (; M) = solver_params(simcase) # save a .vtu file every M steps
+    (; vtu_interval) = export_params(simcase) # a .vtu every vtu_interval steps; 0: only the initial one
     (; matrix_freq_update) = solver_params(simcase) # rebuild+refactorize the operator every N steps
     @unpack model = am
 
@@ -348,7 +348,7 @@ function solve_inc_primal_unsteady(am::AirfoilModel, simcase::Airfoil, filename,
             push!(UH, copy(uh.free_values))
             push!(PH, copy(ph.free_values))
 
-            if mod(idx, M) == 0
+            if vtu_interval > 0 && mod(idx, vtu_interval) == 0
                 pvd[t] = createvtk(Ω, joinpath(res_path, "$(filename)_$t.vtu");
                     nsubcells=order, cellfields=["uh" => uh, "ph" => ph])
             end

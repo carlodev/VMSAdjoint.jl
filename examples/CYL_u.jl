@@ -41,9 +41,9 @@ timep = TimeParameters(dt=0.10, tF=50.0, t_endramp=1.0, time_window=(20.0, 50.0)
 
 meshinfo = AirfoilMesh(AoA= AoA, meshref=1, H = 5.0, Lback = 10)
 meshp = MeshParameters((1,1), 2, meshinfo)
-exportp = ExportParameters(printinitial=true,printmodel=true,name_tags=["airfoil"], fieldexport=[["uh","ph","friction"]])
+exportp = ExportParameters(vtu_interval=1, printinitial=true,printmodel=true,name_tags=["airfoil"], fieldexport=[["uh","ph","friction"]])
 
-solverp = SolverParameters(θ=1.0, M=1, matrix_freq_update=2) #M = 1 export every time-step
+solverp = SolverParameters(θ=1.0, matrix_freq_update=2)
 
 simparams = SimulationParameters(timep,physicalp,solverp,exportp)
 

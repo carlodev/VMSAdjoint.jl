@@ -57,9 +57,9 @@ timep = TimeParameters(dt=0.05, tF=1.0, time_window=(0.8, 1.0)) #the time-window
 
 meshinfo = AirfoilMesh(AoA= AoA, meshref=1) #increasing meshref, we increse the resolution of the mesh in the domain
 meshp = MeshParameters((1,1), 2, meshinfo)
-exportp = ExportParameters(printinitial=true,printmodel=true,name_tags=["airfoil"], fieldexport=[["uh","ph","friction"]])
+exportp = ExportParameters(vtu_interval=1, printinitial=true,printmodel=true,name_tags=["airfoil"], fieldexport=[["uh","ph","friction"]])
 
-solverp = SolverParameters(θ=1.0,  M=1, matrix_freq_update=4) 
+solverp = SolverParameters(θ=1.0, matrix_freq_update=4) 
 
 simparams = SimulationParameters(timep,physicalp,solverp,exportp)
 

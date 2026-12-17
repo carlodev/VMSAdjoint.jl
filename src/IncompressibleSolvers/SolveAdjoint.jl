@@ -118,7 +118,7 @@ function solve_inc_adj_unsteady(am::AirfoilModel, simcase::Airfoil, d_boundary::
     order = fe_order(simcase)
     (; t0, tF, dt, time_window) = time_params(simcase)
     (; θ) = solver_params(simcase)
-    (; M) = solver_params(simcase) # save a .vtu file every M steps
+    (; vtu_interval) = export_params(simcase) # a .vtu every vtu_interval steps; 0: only the initial one
     (; matrix_freq_update) = solver_params(simcase) # rebuild+refactorize the operator every N steps
     @unpack Ω, UH = params
 
@@ -196,7 +196,7 @@ function solve_inc_adj_unsteady(am::AirfoilModel, simcase::Airfoil, d_boundary::
             push!(UH_ADJ, copy(ϕu.free_values))
             push!(PH_ADJ, copy(ϕp.free_values))
 
-            if mod(idx, M) == 0
+            if vtu_interval > 0 && mod(idx, vtu_interval) == 0
                 # adjoint pseudo-step idx maps to physical time time_vec[t_length - idx]
                 t_adj = time_vec[max(1, t_length - idx)]
                 pvd[t_adj] = createvtk(Ω, joinpath(res_path, "$(filename)_$t_adj.vtu");
