@@ -115,9 +115,21 @@ function get_nodes_idx(model, AoA::Float64, tag::String)
     airfoil_points_top, idx_top = remove_outliers_from_curve(airfoil_points[IDX_TOP], 0.01)
     airfoil_points_bottom, idx_bottom = remove_outliers_from_curve(airfoil_points[IDX_BOTTOM], 0.01)
 
+    # AirfoilTools' AirfoilPoints needs both sides to start at the same LE point,
+    # but the normal filter above drops the LE node (|n_y| ≤ 0.1) from both.
+    # Prepend the node of minimum x (AirfoilTools' own LE rule) to each side that
+    # lacks it, in the points and in the indices that sample fields on them.
+    # This side split is deleted in phase 2 (sides come from the mesh tags).
+    i_le = argmin(getindex.(airfoil_points, 1))
+    p_le = airfoil_points[i_le]
+    with_le(points, idx) = first(points) == p_le ? (points, idx) :
+                           (pushfirst!(copy(points), p_le), pushfirst!(copy(idx), idx_uniques[i_le]))
+    airfoil_points_top, idx_top_unique = with_le(airfoil_points_top, IDX_TOP_UNIQUE[idx_top])
+    airfoil_points_bottom, idx_bottom_unique = with_le(airfoil_points_bottom, IDX_BOTTOM_UNIQUE[idx_bottom])
+
     params = Dict(
-        :IDX_TOP_UNIQUE => IDX_TOP_UNIQUE[idx_top],
-        :IDX_BOTTOM_UNIQUE => IDX_BOTTOM_UNIQUE[idx_bottom],
+        :IDX_TOP_UNIQUE => idx_top_unique,
+        :IDX_BOTTOM_UNIQUE => idx_bottom_unique,
         :IDX_TOP => IDX_TOP, :IDX_BOTTOM => IDX_BOTTOM)
 
     return airfoil_points_top, airfoil_points_bottom, params
@@ -138,7 +150,7 @@ function ParametersAdj.AirfoilModel(model, mcase::Airfoil; tag="airfoil")
         "extraction are 2D-only (the solver and sensitivity kernels are dimension-generic)."))
     nodesu, nodesl, params = get_nodes_idx(model, AoA, tag)
 
-    ap = AirfoilPoints(getindex.(nodesu, 1), getindex.(nodesl, 1), getindex.(nodesu, 2), getindex.(nodesl, 2))
+    ap = AirfoilPoints(getindex.(nodesu, 1), getindex.(nodesu, 2), getindex.(nodesl, 1), getindex.(nodesl, 2))
     nu, nl = get_normals(model, params, tag)
     an = AirfoilNormals(map(n -> [n...], nu), map(n -> [n...], nl))
 

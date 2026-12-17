@@ -24,6 +24,23 @@ function find_origin_idx(leading_edge_points::Vector)
     return idx
 end
 
+"""
+    gmsh_surfaces(ap::AirfoilPoints) -> (; xu, yu, xl, yl)
+
+The surfaces in the layout that the Gmsh recipes below were written for, the one
+of AirfoilTools before its v2 `AirfoilPoints`: the upper surface from the
+trailing edge to the leading edge (LE included), the lower one from the point
+after the LE to the trailing edge. AirfoilTools now holds both from the LE to the
+trailing edge, sharing the LE point. The recipes are deleted in phase 2
+(INTEGRATION.md), when meshing moves to AirfoilGmsh.
+
+The recipes place the trailing edge at (1, 0) themselves: read a blunt
+trailing edge thinner than 5e-3 chords with `AirfoilPoints(x, y; closing_tol = 0)`,
+or AirfoilTools closes it onto the upper trailing-edge point.
+"""
+gmsh_surfaces(ap::AirfoilPoints) =
+    (xu=reverse(ap.xu), yu=reverse(ap.yu), xl=ap.xl[2:end], yl=ap.yl[2:end])
+
 #############################################################################
 # Gmsh session helpers
 #############################################################################

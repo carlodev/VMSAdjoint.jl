@@ -12,7 +12,7 @@ function build_structured_msh(am::AirfoilMesh, airfoil_design::AirfoilDesign, it
     
     function split_splines_points(airfoil_points::AirfoilPoints, AoA::Float64; pos=0.065, chord = 1.0)
             
-        @unpack xu,xl,yu,yl = airfoil_points
+        (; xu, xl, yu, yl) = gmsh_surfaces(airfoil_points)
 
         threshold = pos * chord
         top_LE_point = findmin(abs.(xu .- threshold))[2]

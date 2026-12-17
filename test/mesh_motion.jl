@@ -49,10 +49,13 @@ function tagged_square(n::Int=6)
 end
 
 @testset "airfoil_surface_displacement" begin
+    # AirfoilPoints(xu, yu, xl, yl): both sides start at the same LE point, so
+    # the perturbations below leave the LE (x = 0) in place
     x = collect(LinRange(0.0, 1.0, 11))
-    ap0 = AirfoilPoints(x, x, 0.1 .* x, -0.1 .* x)
+    away = x .> 0
+    ap0 = AirfoilPoints(x, 0.1 .* x, x, -0.1 .* x)
     # upper surface raised by 0.02, lower surface untouched
-    ap1 = AirfoilPoints(x, x, 0.1 .* x .+ 0.02, -0.1 .* x)
+    ap1 = AirfoilPoints(x, 0.1 .* x .+ 0.02 .* away, x, -0.1 .* x)
 
     f = airfoil_surface_displacement(ap0, ap1, 0.0)
     # a point sitting on the upper surface picks up the upper-side Δy
@@ -63,8 +66,8 @@ end
 
     # side selection is by proximity to the baseline surfaces, not by sign(y):
     # a cambered geometry whose lower surface sits entirely above y = 0
-    ap0c = AirfoilPoints(x, x, 0.3 .+ 0.1 .* x, 0.1 .+ 0.1 .* x)
-    ap1c = AirfoilPoints(x, x, 0.3 .+ 0.1 .* x, 0.1 .+ 0.1 .* x .- 0.05)
+    ap0c = AirfoilPoints(x, 0.1 .+ 0.1 .* x .+ 0.2 .* away, x, 0.1 .+ 0.1 .* x)
+    ap1c = AirfoilPoints(x, 0.1 .+ 0.1 .* x .+ 0.2 .* away, x, 0.1 .+ 0.1 .* x .- 0.05 .* away)
     fc = airfoil_surface_displacement(ap0c, ap1c, 0.0)
     @test fc(VectorValue(0.5, 0.15))[2] ≈ -0.05   # on the lower surface, y > 0
     @test fc(VectorValue(0.5, 0.35))[2] ≈ 0.0     # on the upper surface
@@ -79,10 +82,10 @@ end
     # regenerates one from the weights): Δy is resampled onto the baseline
     # stations, so a denser point set describing the SAME shape gives no motion
     xd = collect(LinRange(0.0, 1.0, 37))
-    ap1_dense = AirfoilPoints(xd, xd, 0.1 .* xd .+ 0.02, -0.1 .* xd)
+    ap1_dense = AirfoilPoints(xd, 0.1 .* xd .+ 0.02 .* (xd .> 0), xd, -0.1 .* xd)
     fd = airfoil_surface_displacement(ap0, ap1_dense, 0.0)
     @test fd(VectorValue(0.5, 0.05))[2] ≈ 0.02
-    ap_same_dense = AirfoilPoints(xd, xd, 0.1 .* xd, -0.1 .* xd)
+    ap_same_dense = AirfoilPoints(xd, 0.1 .* xd, xd, -0.1 .* xd)
     fsame = airfoil_surface_displacement(ap0, ap_same_dense, 0.0)
     @test abs(fsame(VectorValue(0.5, 0.05))[2]) < 1e-12
     @test abs(fsame(VectorValue(0.3, -0.03))[2]) < 1e-12

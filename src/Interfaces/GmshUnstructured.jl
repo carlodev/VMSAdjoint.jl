@@ -62,7 +62,7 @@ function build_unstructured_msh(am::AirfoilMesh, airfoil_design::AirfoilDesign, 
 
     function split_splines_points(airfoil_points::AirfoilPoints, AoA::Float64; pos=0.065, chord = 1.0)
          
-        @unpack xu,xl,yu,yl = airfoil_points
+        (; xu, xl, yu, yl) = gmsh_surfaces(airfoil_points)
         xur,yur = zeros(length(xu)),zeros(length(xu))
     
         for (i,(x,y)) in enumerate(zip(xu,yu))
