@@ -112,6 +112,16 @@ They will published soon - they are still under development
 ## Note
 The package has been developed having in mind the parallelization, which is going to be implemented.
 
+## Tests
+
+    julia +1.12.6 --startup-file=no --project=. -e 'using Pkg; Pkg.test()'
+
+Unit tests, plus `test/steady_workflow.jl`: the steady workflow on a coarse
+mesh (mesh, primal, adjoint, gradient), written as an example and runnable on
+its own. It checks that each step runs, not the accuracy of the gradient. The
+validation against the reference figure is `test/reference/figure_case.jl`,
+run by hand (see `test/reference/README.md`).
+
 ## Contributing
 It is a collaborative project open to contributions. You can:
 - Open a new issue

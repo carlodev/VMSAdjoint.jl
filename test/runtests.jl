@@ -105,12 +105,10 @@ using VMSAdjoint.IteratorTools: bounds_w
         include("transient_solve.jl")
     end
 
-    # Heavy integration smoke test (mesh generation + steady primal/adjoint/sensitivity).
-    # Run with: VMSADJOINT_SMOKE=1 julia --project -e 'using Pkg; Pkg.test()'
-    if get(ENV, "VMSADJOINT_SMOKE", "0") == "1"
-        @testset "steady smoke" begin
-            include("smoke_steady.jl")
-        end
+    # The steady workflow runs end to end: mesh, primal, adjoint, gradient.
+    # The validation against the reference figure is test/reference/ (not run here).
+    @testset "steady workflow" begin
+        include("steady_workflow.jl")
     end
 
 end

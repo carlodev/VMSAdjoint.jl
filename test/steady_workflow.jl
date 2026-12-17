@@ -1,0 +1,96 @@
+# =============================================================================
+# Steady adjoint gradient of a NACA 0012 (AoA = 2.5 deg, Re = 1000)
+#
+# The whole workflow on a coarse structured mesh:
+#   mesh → steady primal → objective → steady adjoint → gradient
+#
+# Run by Pkg.test(), or on its own:
+#   julia +1.12.6 --startup-file=no --project=. test/steady_workflow.jl
+#
+# The test checks that every step runs and returns finite numbers, and that CD
+# and CL are positive at +2.5°. It does not check accuracy: the gradient is
+# validated against the reference figure in test/reference/.
+# =============================================================================
+
+using VMSAdjoint
+using AirfoilTools
+using SegregatedVMSSolver.ParametersDef
+using Test
+
+# ---------------------------------------------------------------------------
+# Geometry and design: RBF control points on both surfaces
+# ---------------------------------------------------------------------------
+# closing_tol = 0 keeps the blunt trailing edge open, as the Gmsh recipes expect
+ap0 = AirfoilPoints(read_airfoil(joinpath(@__DIR__, "..", "examples", "n0012.csv"))...;
+    closing_tol=0)
+
+control_px = collect(LinRange(0.1, 0.9, 4))           # 4 + 4 = 8 design parameters
+rbfg = RBFGeometry(ControlPoints(control_px, control_px),
+    RBFFunctionLocalSupport(RBF_CP4, 0.25))            # support radius 0.25
+rbfd = RBFDesign(rbfg, ap0)
+
+# ---------------------------------------------------------------------------
+# Flow, mesh and solver parameters
+# ---------------------------------------------------------------------------
+physicalp = PhysicalParameters(Re=1000, u_in=[1.0, 0.0])
+meshinfo = AirfoilMesh{Structured}(AoA=2.5, MS=MeshSize(meshref=0.5))   # coarse C-mesh
+timep = TimeParameters(dt=0.05, tF=1.0)    # the steady solvers use dt in the stabilization only
+solverp = SolverParameters(θ=1.0)
+exportp = ExportParameters(printinitial=false, printmodel=false, name_tags=["airfoil"],
+    fieldexport=[["uh", "ph"]])
+
+airfoil_case = Airfoil(MeshParameters((1, 1), 2, meshinfo),
+    SimulationParameters(timep, physicalp, solverp, exportp),
+    StabilizedProblem(VMS(1)))
+
+# Objective: small drag and CL = 1. The adjoint boundary value is -dJ/d[CD, CL].
+J(CDCL) = 8 * CDCL[1]^2 + (CDCL[2] - 1.0)^2
+
+thick_penalty = ThickPenalty()   # inactive
+δ = 1e-4                         # design perturbation
+solver = AdjSolver(δ=δ)          # mesh motion: perturbed airfoils deform the baseline mesh
+
+# Meshes and results are written to the working directory: use a temporary one
+cd(mktempdir()) do
+
+    # -----------------------------------------------------------------------
+    # 1. Mesh of the baseline airfoil
+    # -----------------------------------------------------------------------
+    model = generate_model(rbfd, 0, 0.0, meshinfo, physicalp, "MeshFiles")
+    am = AirfoilModel(model, airfoil_case)
+
+    # -----------------------------------------------------------------------
+    # 2. Steady primal: Picard sweeps until the relative change is below 1e-6
+    #    (18 sweeps here; picard_iters is the cap)
+    # -----------------------------------------------------------------------
+    uh, ph = solve_inc_primal(am, airfoil_case, :steady; picard_iters=50)
+
+    # -----------------------------------------------------------------------
+    # 3. Objective and the adjoint boundary condition
+    # -----------------------------------------------------------------------
+    fval, CDCL = obj_fun(am, airfoil_case, uh, ph, thick_penalty, J)
+    adj_bc = -dJobj_fun(J, CDCL)
+    @test isfinite(fval)
+    @test all(>(0), CDCL)     # CD and CL positive at +2.5°
+
+    # -----------------------------------------------------------------------
+    # 4. Steady adjoint
+    # -----------------------------------------------------------------------
+    uhadj, _ = solve_inc_adj(am, airfoil_case, adj_bc, :steady, uh, ph)
+    @test all(isfinite, uhadj.free_values)
+
+    # -----------------------------------------------------------------------
+    # 5. Gradient: perturb each design parameter by δ, deform the mesh, and
+    #    integrate the adjoint sensitivity on the airfoil
+    # -----------------------------------------------------------------------
+    Ndes = length(design_parameters(rbfd))
+    grad = zeros(Ndes)
+    for i in 1:Ndes
+        am_i, dh = perturbed_airfoil_model(rbfd, i, δ, am, airfoil_case, solver, "MeshPerturb")
+        grad[i], _ = compute_sensitivity(am, am_i, rbfd, i, δ, airfoil_case, thick_penalty,
+            uh, uhadj; mesh_velocity=dh)
+    end
+    @test all(isfinite, grad)
+
+    @info "Steady workflow" CD = CDCL[1] CL = CDCL[2] J = fval grad
+end
