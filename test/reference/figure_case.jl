@@ -6,18 +6,32 @@
 #
 #   julia +1.12.6 --startup-file=no --project=. test/reference/figure_case.jl [steady] [unsteady]
 #
-# Writes figure_<mode>.csv and figure.png next to this file. Not part of Pkg.test().
+# Writes figure_<mode>.csv next to this file, then figure.png from the CSVs that
+# exist, so each mode can be rerun alone. Not part of Pkg.test().
+#
+# Gmsh's unstructured meshes differ slightly from one generation to the next
+# (INTEGRATION.md, phase 0 notes), so the mesh is generated once, kept as
+# figure_mesh.msh, and reused by every mode and every later run. Delete it to remesh.
 
 using VMSAdjoint
 using AirfoilTools
+using GridapGmsh: GmshDiscreteModel
 using Plots
 using Printf
 using SegregatedVMSSolver.ParametersDef
-using VMSAdjoint.IteratorTools: generate_model, obj_fun, compute_sensitivity
 
 const FIGURE_DIR = @__DIR__
+const FIGURE_MESH = joinpath(FIGURE_DIR, "figure_mesh.msh")
 
-function figure_case()
+# Steady: dt enters only the stabilization. Unsteady: the primal settles by
+# t ≈ 10, so the window starts there; with tF = 19 the adjoint has had
+# τ = tF - t ∈ [6, 9] over it: the shape of the gradient, not yet its magnitude
+# (τ ≳ 20 for ≈ 2 %, e.g. tF = 33). README.md, "Time window of the unsteady run".
+time_parameters(mode::Symbol) =
+    mode === :unsteady ? TimeParameters(dt=0.05, tF=19.0, time_window=(10.0, 13.0)) :
+    TimeParameters(dt=0.05, tF=10.0)
+
+function figure_case(mode::Symbol=:steady)
     # closing_tol = 0 keeps the blunt trailing edge of the file open, as the Gmsh recipes expect
     ap0 = AirfoilPoints(read_airfoil(joinpath(FIGURE_DIR, "..", "..", "examples", "n0012.csv"))...;
         closing_tol=0)
@@ -28,12 +42,18 @@ function figure_case()
     meshinfo = AirfoilMesh{Unstructured}(elements=:TRI, AoA=2.5,
         MS=MeshSize(BL_fl=1e-4, BL_tt=0.01, meshref=1.0, H=3.0, Lback=3.0))
     case = Airfoil(MeshParameters((1, 1), 2, meshinfo),
-        SimulationParameters(TimeParameters(dt=0.05, tF=10.0, time_window=(8.0, 10.0)), physicalp,
-            SolverParameters(θ=1.0, M=10^6, matrix_freq_update=4),
-            ExportParameters(printinitial=false, printmodel=false, name_tags=["airfoil"],
+        SimulationParameters(time_parameters(mode), physicalp,
+            SolverParameters(θ=1.0, matrix_freq_update=4),
+            ExportParameters(vtu_interval=0, printinitial=false, printmodel=false, name_tags=["airfoil"],
                 fieldexport=[["uh", "ph"]])),
         StabilizedProblem(VMS(2)))
     return (; rbfd, physicalp, meshinfo, case, control_px)
+end
+
+"Model of figure_mesh.msh, generating the file first if it is missing."
+function figure_model(rbfd, meshinfo, physicalp)
+    isfile(FIGURE_MESH) || cp(create_msh(meshinfo, rbfd, physicalp, "MeshFiles"), FIGURE_MESH)
+    return GmshDiscreteModel(FIGURE_MESH)
 end
 
 """
@@ -44,9 +64,9 @@ gradient per design parameter, all `mode` (`:steady` or `:unsteady`). The steady
 primal runs to its Picard tolerance; the unsteady one is averaged over the window.
 """
 function run_figure_case(mode::Symbol, workdir)
-    (; rbfd, physicalp, meshinfo, case) = figure_case()
+    (; rbfd, physicalp, meshinfo, case) = figure_case(mode)
     cd(workdir) do
-        am = AirfoilModel(generate_model(rbfd, 0, 0.0, meshinfo, physicalp, "MeshFiles"), case)
+        am = AirfoilModel(figure_model(rbfd, meshinfo, physicalp), case)
         uh, ph = mode === :steady ? solve_inc_primal(am, case, :steady; picard_iters=200) :
                  solve_inc_primal(am, case, :unsteady)
         _, (CD, CL) = obj_fun(am, case, uh, ph, ThickPenalty(), first)
@@ -67,8 +87,10 @@ function run_figure_case(mode::Symbol, workdir)
     end
 end
 
+figure_csv(mode) = joinpath(FIGURE_DIR, "figure_$mode.csv")
+
 function write_figure_csv(mode, res, control_px)
-    open(joinpath(FIGURE_DIR, "figure_$mode.csv"), "w") do io
+    open(figure_csv(mode), "w") do io
         println(io, "# $mode primal and adjoint: CD = $(res.CD), CL = $(res.CL)")
         println(io, "i,side,x,dCD,dCL")
         for i in eachindex(res.dCD)
@@ -78,22 +100,34 @@ function write_figure_csv(mode, res, control_px)
     end
 end
 
+"`(dCD, dCL)` from figure_<mode>.csv."
+function read_figure_csv(mode)
+    rows = split.(readlines(figure_csv(mode))[3:end], ",")
+    return parse.(Float64, getindex.(rows, 4)), parse.(Float64, getindex.(rows, 5))
+end
+
+function plot_figure()
+    xlabel = "design parameter (1-20 upper, 21-40 lower)"
+    pL = plot(; xlabel, ylabel="CL gradient")
+    pD = plot(; xlabel, ylabel="CD gradient")
+    for m in (:steady, :unsteady)
+        isfile(figure_csv(m)) || continue
+        dCD, dCL = read_figure_csv(m)
+        plot!(pL, dCL; lw=3, marker=:circle, ms=3, label="$m")
+        plot!(pD, dCD; lw=3, marker=:circle, ms=3, label="$m")
+    end
+    savefig(plot(pL, pD; layout=(1, 2), size=(1200, 450), left_margin=16Plots.mm,
+        bottom_margin=6Plots.mm), joinpath(FIGURE_DIR, "figure.png"))
+end
+
 if abspath(PROGRAM_FILE) == @__FILE__
     modes = isempty(ARGS) ? [:steady, :unsteady] : Symbol.(ARGS)
     (; control_px) = figure_case()
-    results = Dict{Symbol,Any}()
     for m in modes
-        results[m] = run_figure_case(m, mktempdir())
-        write_figure_csv(m, results[m], control_px)   # written as soon as the mode is done
-        @printf("%s: CD = %.6f, CL = %.6f\n", m, results[m].CD, results[m].CL)
+        res = run_figure_case(m, mktempdir())
+        write_figure_csv(m, res, control_px)   # written as soon as the mode is done
+        @printf("%s: CD = %.6f, CL = %.6f\n", m, res.CD, res.CL)
         flush(stdout)
     end
-    pL = plot(xlabel="design parameter (1-20 upper, 21-40 lower)", ylabel="CL gradient")
-    pD = plot(xlabel="design parameter (1-20 upper, 21-40 lower)", ylabel="CD gradient")
-    for m in modes
-        plot!(pL, results[m].dCL; lw=3, marker=:circle, ms=3, label="$m")
-        plot!(pD, results[m].dCD; lw=3, marker=:circle, ms=3, label="$m")
-    end
-    savefig(plot(pL, pD; layout=(1, 2), size=(1200, 450), left_margin=10Plots.mm,
-        bottom_margin=6Plots.mm), joinpath(FIGURE_DIR, "figure.png"))
+    plot_figure()
 end
