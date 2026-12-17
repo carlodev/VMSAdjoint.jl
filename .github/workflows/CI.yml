@@ -7,6 +7,10 @@ on:
     tags: ['*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      figure_modes:
+        description: 'Modes of the acceptance test (test/figure_test.jl): steady, or steady,unsteady (about an hour more)'
+        default: 'steady'
 concurrency:
   # Skip intermediate builds: always.
   # Cancel intermediate builds: only if it is a pull request build.
@@ -19,7 +23,8 @@ jobs:
   test:
     name: Julia ${{ matrix.version }} - ${{ matrix.os }} - ${{ matrix.arch }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    # Pkg.test() with the steady acceptance test; a manual run with the unsteady mode gets longer
+    timeout-minutes: ${{ inputs.figure_modes == 'steady,unsteady' && 240 || 90 }}
     permissions: # needed to allow julia-actions/cache to proactively delete old caches that it has created
       actions: write
       contents: read
@@ -64,3 +69,14 @@ jobs:
       - uses: julia-actions/julia-runtest@v1
         with:
           project: VMSAdjoint
+        env:
+          VMSADJOINT_FIGURE_MODES: ${{ inputs.figure_modes || 'steady' }}
+          VMSADJOINT_FIGURE_OUT: ${{ runner.temp }}/figure
+      # The acceptance test's runs, also when it fails: draw them with
+      # test/reference/plot_figure.jl --check=DIR
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: figure-runs
+          path: ${{ runner.temp }}/figure
+          if-no-files-found: ignore

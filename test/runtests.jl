@@ -171,9 +171,13 @@ using VMSAdjoint.IncompressibleSolvers: picard_stalled
     end
 
     # The steady workflow runs end to end: mesh, primal, adjoint, gradient.
-    # The validation against the reference figure is test/reference/ (not run here).
     @testset "steady workflow" begin
         include("steady_workflow.jl")
+    end
+
+    # The acceptance test: the gradient of the reference figure (test/reference/README.md)
+    @testset "reference figure" begin
+        include("figure_test.jl")
     end
 
 end

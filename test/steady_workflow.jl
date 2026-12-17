@@ -8,8 +8,9 @@
 #   julia +1.12.6 --startup-file=no --project=. test/steady_workflow.jl
 #
 # The test checks that every step runs and returns finite numbers, and that CD
-# and CL are positive at +2.5°. It does not check accuracy: the gradient is
-# validated against the reference figure in test/reference/.
+# and CL are positive at +2.5°. It does not check accuracy: the acceptance test,
+# run next by Pkg.test() (figure_test.jl), checks the gradient against the
+# reference figure.
 # =============================================================================
 
 using VMSAdjoint
@@ -102,7 +103,7 @@ cd(mktempdir()) do
           join(("  dJ/dw[$i] ($(i <= 4 ? "upper" : "lower"), x = $(round(control_px[mod1(i, 4)], digits=2))) = $(grad[i])"
                 for i in 1:Ndes), "\n")
 
-    # Reasonable values, not accuracy (the gradient is validated in test/reference/).
+    # Reasonable values, not accuracy (the acceptance test checks the gradient).
     # J is dominated by its lift term: dJ/dw ≈ 2(CL - 1) dCL/dw with CL ≪ 1, and
     # raising the upper surface near the leading edge raises CL (J falls). Only
     # that sign is checked: on a mesh this coarse the adjoint gradient differs

@@ -1,28 +1,42 @@
-# Validation against the owner's reference figure (README.md): the CD and CL
-# gradient of a NACA 0012 at AoA 2.5°, Re 1000, for 20 + 20 RBF control points.
-# Setup of examples/EX_Sensitivity_MeshTypes_Robustness.jl; the gradient uses
-# the RBF path (normal velocity from the vertical RBF displacement), as the
-# figure does.
+# The acceptance test of VMSAdjoint (README.md): the CD and CL gradient of a
+# NACA 0012 at AoA 2.5°, Re 1000, for 20 + 20 RBF control points, against the
+# owner's reference figure. Setup of examples/EX_Sensitivity_MeshTypes_Robustness.jl;
+# the gradient uses the RBF path (normal velocity from the vertical RBF
+# displacement), as the figure does.
 #
-#   julia +1.12.6 --startup-file=no --project=. test/reference/figure_case.jl [steady] [unsteady] [--mesh=va|ag]
+#   julia +1.12.6 --startup-file=no --project=. test/reference/figure_case.jl [steady] [unsteady] [--mesh=ag|va] [--out=DIR] [--update]
 #
-# Two meshes, each generated once and kept next to this file (Gmsh's
-# unstructured meshes differ slightly from one generation to the next,
-# INTEGRATION.md, phase 0 notes):
-# - va (default): figure_mesh.msh, made by VA's own Gmsh code before
-#   AirfoilGmsh, the mesh of the validated figure. It has the one airfoil group
-#   `airfoil`. VA can no longer make it: do not delete it.
-# - ag: figure_mesh_ag.msh, the same mesh made with AirfoilGmsh (README.md,
-#   "The AirfoilGmsh mesh"), with the side groups. Delete it to remesh.
+# With no mode it runs both. Each run is checked at two levels (check_figure):
+# - the baseline: the stored run of the same mesh, which the code must
+#   reproduce to round-off. A change that moves the gradient on purpose
+#   rebaselines it with --update, and says why in README.md;
+# - the reference: the owner's figure (figure_<mode>.csv, VA's mesh), never
+#   rebaselined. Every gradient component keeps its sign, and the gradient
+#   stays within REFERENCE_TOL of it.
 #
-# Writes figure_<mode>.csv (va) or figure_ag_<mode>.csv (ag) next to this file,
-# then draws figure.png from the CSVs that exist, so each mode can be rerun
-# alone. The drawing is plot_figure.jl, run in the default environment:
-# VMSAdjoint's has no Plots. Not part of Pkg.test().
+# Pkg.test() runs the steady mode on the AirfoilGmsh mesh (test/figure_test.jl);
+# CI does too, on every push. At the end of every phase both modes are run here
+# and the picture is looked at.
+#
+# Two stored meshes (Gmsh's unstructured meshes differ slightly from one
+# generation to the next, INTEGRATION.md, phase 0 notes):
+# - ag (default): figure_mesh_ag.msh, the mesh made with AirfoilGmsh
+#   (README.md, "The AirfoilGmsh mesh"), with the side groups. Baseline
+#   figure_ag_<mode>.csv. Delete the mesh to remesh, then rebaseline.
+# - va: figure_mesh.msh, made by VA's own Gmsh code before AirfoilGmsh, the
+#   mesh of the reference figure. It has the one airfoil group `airfoil`. VA
+#   can no longer make it: do not delete it. Its baseline is the reference.
+#
+# Each run is written to DIR (default: a new temporary folder) as
+# run_<mesh>_<mode>.csv, never over the stored CSVs; then plot_figure.jl draws
+# DIR/figure_check.png: the reference, the baseline and this run. --update
+# also writes the baseline and redraws figure.png. The drawing runs in the
+# default environment: VMSAdjoint's has no Plots.
 
 using VMSAdjoint
 using AirfoilTools
-using Printf
+using LinearAlgebra: norm
+using Test
 using SegregatedVMSSolver.ParametersDef
 
 const FIGURE_DIR = @__DIR__
@@ -90,14 +104,14 @@ function figure_mesh(mesh::Symbol, rbfd, case)
 end
 
 """
-    run_figure_case(mode, workdir; mesh = :va) -> (; CD, CL, dCD, dCL)
+    run_figure_case(mode, workdir; mesh = :ag) -> (; CD, CL, dCD, dCL)
 
 Primal, adjoints for CD and CL (boundary values [-1, 0] and [0, -1]) and the
 gradient per design parameter, all `mode` (`:steady` or `:unsteady`), on the
 stored mesh `mesh`. The steady primal runs to its Picard tolerance; the
 unsteady one is averaged over the window.
 """
-function run_figure_case(mode::Symbol, workdir; mesh::Symbol=:va)
+function run_figure_case(mode::Symbol, workdir; mesh::Symbol=:ag)
     (; rbfd, case) = figure_case(mode)
     cd(workdir) do
         am = AirfoilModel(rbfd, figure_mesh(mesh, rbfd, case), case)
@@ -118,7 +132,11 @@ function run_figure_case(mode::Symbol, workdir; mesh::Symbol=:va)
     end
 end
 
-figure_csv(mode, mesh::Symbol=:va) = joinpath(FIGURE_DIR, mesh === :va ? "figure_$mode.csv" : "figure_$(mesh)_$mode.csv")
+"The stored CSV of `mode` on `mesh`: the baseline, which for VA's mesh is the reference figure."
+figure_csv(mode, mesh::Symbol) = joinpath(FIGURE_DIR, mesh === :va ? "figure_$mode.csv" : "figure_$(mesh)_$mode.csv")
+
+"The CSV of a run of `mode` on `mesh`, written to `dir`."
+run_csv(dir, mode, mesh::Symbol) = joinpath(dir, "run_$(mesh)_$mode.csv")
 
 function write_figure_csv(file, mode, res, control_px)
     open(file, "w") do io
@@ -131,26 +149,106 @@ function write_figure_csv(file, mode, res, control_px)
     end
 end
 
-"Draw figure.png with plot_figure.jl, in a separate process on the default environment (it has Plots)."
-function plot_figure()
-    script = joinpath(FIGURE_DIR, "plot_figure.jl")
-    # julia_cmd() carries no --project: the child process uses the default environment
-    success(run(ignorestatus(`$(Base.julia_cmd()) --startup-file=no $script`))) ||
-        @warn "figure.png not drawn; the CSVs are written. Draw it with: julia --startup-file=no $script"
+"`(; CD, CL, dCD, dCL)` from a CSV written by `write_figure_csv`."
+function read_figure_csv(file)
+    lines = readlines(file)
+    CD, CL = parse.(Float64, match(r"CD = (\S+), CL = (\S+)$", lines[1]).captures)
+    rows = split.(lines[3:end], ",")
+    return (; CD, CL, dCD=parse.(Float64, getindex.(rows, 4)), dCL=parse.(Float64, getindex.(rows, 5)))
 end
 
+# Same mesh, same code: the run reproduces its baseline. Runs from the stored
+# mesh are deterministic (two on one machine agree bit for bit, 2026-12-17);
+# 1e-5 leaves room for another machine's round-off. Any change to the method
+# moves the gradient far more.
+const BASELINE_RTOL = 1e-5
+
+# Against the reference figure (VA's mesh). Measured on the AirfoilGmsh mesh,
+# 2026-12-17: CD, CL within 0.8 %; gradient 2.3 % (CD) and 7.7 % (CL) steady,
+# 11 % and 7.5 % unsteady (relative L2), no sign change. The limits leave room
+# for the meshes' noise (README.md) and the changes the phases make to the method.
+const REFERENCE_TOL = (coefficients=0.02, steady=0.10, unsteady=0.15)
+# Signs are checked where the reference is above this fraction of its largest
+# component (the smallest is 1 % of it, for CL)
+const SIGN_FLOOR = 0.05
+
+relative_l2(a, b) = norm(a - b) / norm(b)
+
+"""
+    check_figure(res, mode; mesh = :ag, baseline = true)
+
+The tests of a run `res` of `mode` on `mesh`: against the stored baseline of
+the mesh (skipped with `baseline = false`, when rebaselining), and against the
+reference figure.
+"""
+function check_figure(res, mode::Symbol; mesh::Symbol=:ag, baseline::Bool=true)
+    ref = read_figure_csv(figure_csv(mode, :va))
+    pct(a, b) = round(100relative_l2(a, b), digits=2)
+    @info "figure, $mode, $mesh mesh: CD = $(round(res.CD, sigdigits=6)), CL = $(round(res.CL, sigdigits=6)); " *
+          "gradient vs reference $(pct(res.dCD, ref.dCD)) % (CD), $(pct(res.dCL, ref.dCL)) % (CL)"
+    @testset "figure, $mode, $mesh mesh" begin
+        if baseline
+            @testset "baseline ($(basename(figure_csv(mode, mesh))))" begin
+                base = read_figure_csv(figure_csv(mode, mesh))
+                @test res.CD ≈ base.CD rtol = BASELINE_RTOL
+                @test res.CL ≈ base.CL rtol = BASELINE_RTOL
+                @test res.dCD ≈ base.dCD rtol = BASELINE_RTOL
+                @test res.dCL ≈ base.dCL rtol = BASELINE_RTOL
+            end
+        end
+        @testset "reference ($(basename(figure_csv(mode, :va))))" begin
+            @test res.CD ≈ ref.CD rtol = REFERENCE_TOL.coefficients
+            @test res.CL ≈ ref.CL rtol = REFERENCE_TOL.coefficients
+            for (g, gref) in ((res.dCD, ref.dCD), (res.dCL, ref.dCL))
+                k = findall(abs.(gref) .≥ SIGN_FLOOR * maximum(abs, gref))
+                @test k[sign.(g[k]) .!= sign.(gref[k])] == Int[]   # the parameters whose sign changed
+                @test relative_l2(g, gref) ≤ REFERENCE_TOL[mode]
+            end
+        end
+    end
+end
+
+"""
+    plot_figure(args...)
+
+Run plot_figure.jl with `args` in a separate process on the default
+environment (it has Plots): no argument draws figure.png from the stored
+CSVs, `--check=DIR` draws DIR/figure_check.png.
+"""
+function plot_figure(args::AbstractString...)
+    script = joinpath(FIGURE_DIR, "plot_figure.jl")
+    # julia_cmd() carries no --project: the child process uses the default environment
+    success(run(ignorestatus(`$(Base.julia_cmd()) --startup-file=no $script $args`))) ||
+        @warn "Not drawn; the CSVs are written. Draw it with: julia --startup-file=no $script $(join(args, ' '))"
+end
+
+"The value of the command-line option `--name=value`, or `default`."
+cli_option(name, default) = (a = filter(startswith("--$name="), ARGS); isempty(a) ? default : split(last(a), "="; limit=2)[2])
+
 if abspath(PROGRAM_FILE) == @__FILE__
-    meshargs = filter(startswith("--mesh="), ARGS)
-    mesh = isempty(meshargs) ? :va : Symbol(split(last(meshargs), "=")[2])
-    mesh in keys(FIGURE_MESH) || error("--mesh is va or ag, got $mesh")
-    modeargs = filter(!startswith("--"), ARGS)
-    modes = isempty(modeargs) ? [:steady, :unsteady] : Symbol.(modeargs)
+    mesh = Symbol(cli_option("mesh", "ag"))
+    mesh in keys(FIGURE_MESH) || error("--mesh is ag or va, got $mesh")
+    update = "--update" in ARGS
+    update && mesh === :va && error("the baseline of VA's mesh is the reference figure: it is not rebaselined")
+    out = mkpath(cli_option("out", mktempdir(; cleanup=false)))
+    modes = Symbol.(filter(!startswith("--"), ARGS))
+    isempty(modes) && (modes = [:steady, :unsteady])
     (; control_px) = figure_case()
+    results = Dict{Symbol,Any}()
     for m in modes
-        res = run_figure_case(m, mktempdir(); mesh)
-        write_figure_csv(figure_csv(m, mesh), m, res, control_px)   # written as soon as the mode is done
-        @printf("%s, mesh %s: CD = %.6f, CL = %.6f\n", m, mesh, res.CD, res.CL)
+        results[m] = run_figure_case(m, mktempdir(); mesh)
+        write_figure_csv(run_csv(out, m, mesh), m, results[m], control_px)   # written as soon as the mode is done
         flush(stdout)
     end
-    plot_figure()
+    plot_figure("--check=$out")
+    println("Run CSVs and figure_check.png in $out")
+    @testset "acceptance test" begin
+        for m in modes
+            check_figure(results[m], m; mesh, baseline=!update)
+        end
+    end
+    if update   # reached only when the reference tests pass
+        foreach(m -> write_figure_csv(figure_csv(m, mesh), m, results[m], control_px), modes)
+        plot_figure()
+    end
 end

@@ -1,30 +1,62 @@
-# Validation against the reference figure
+# The acceptance test: the reference figure
 
 `figure_case.jl` reproduces the owner's validated figure: the gradient of CD
 and CL of a NACA 0012 with respect to 20 + 20 RBF control points, where the
-adjoint gradient matched finite differences. It is run by hand, not by
-`Pkg.test()`, which only checks that the steady workflow runs
-(`test/steady_workflow.jl`, written as an example).
+adjoint gradient matched finite differences. It is VMSAdjoint's acceptance
+test:
 
-    julia +1.12.6 --startup-file=no --project=. test/reference/figure_case.jl [steady] [unsteady] [--mesh=va|ag]
+- **CI, on every push:** `Pkg.test()` ends with it (`test/figure_test.jl`), in
+  steady mode on the AirfoilGmsh mesh, about 3 minutes after the other tests.
+  CI keeps the run's CSVs as the artifact `figure-runs`. A manual run of the
+  workflow can add the unsteady mode (input `figure_modes`).
+- **At the end of every phase:** both modes, by hand, and the picture is
+  looked at:
 
-With no mode it runs both. Each mode writes `figure_<mode>.csv`
-(`i, side, x, dCD, dCL`, with CD and CL in the first line) next to the script
-when it finishes, or `figure_ag_<mode>.csv` on the AirfoilGmsh mesh;
-`figure.png` is then drawn from the CSVs that exist (the AirfoilGmsh mesh
-dashed), so one mode can be rerun alone. On one core the steady mode takes
-about 8 minutes, the unsteady one about an hour.
+      julia +1.12.6 --startup-file=no --project=. test/reference/figure_case.jl [steady] [unsteady] [--mesh=ag|va] [--out=DIR] [--update]
+
+  With no mode it runs both; the mesh is the AirfoilGmsh one unless
+  `--mesh=va`. On one core the steady mode takes about 8 minutes, the unsteady
+  one about an hour.
+
+Each run is checked at two levels (`check_figure`):
+
+| level | against | checks |
+|---|---|---|
+| baseline | the stored run on the same mesh, `figure_ag_<mode>.csv` | CD, CL and both gradients to `rtol = 1e-5`: the code reproduces it to round-off |
+| reference | the owner's figure, `figure_<mode>.csv` (VA's mesh) | CD and CL within 2 %; no gradient component changes sign (those above 5 % of the largest); the gradient within 10 % (steady) or 15 % (unsteady) in relative L2 |
+
+The reference is never rebaselined. A change that moves the gradient on
+purpose (a phase changing the method) fails the baseline level; rerun with
+`--update`, which writes the new baseline only if the reference level passes,
+and record the change and its reason in "Baseline history" below.
+
+The script writes each run to `DIR` (default: a new temporary folder) as
+`run_<mesh>_<mode>.csv` (`i, side, x, dCD, dCL`, with CD and CL in the first
+line), never over the stored CSVs, then draws `DIR/figure_check.png`: per mode,
+the CL and CD gradient of the run against the reference (grey band) and the
+baseline (dashed). `--update` also redraws `figure.png` from the stored CSVs.
+The drawing (`plot_figure.jl`) runs in the default environment, which has
+Plots; VMSAdjoint's does not.
 
 Gmsh's unstructured meshes are not deterministic: the same case meshed twice
 gives a few nodes more or less (14315–14321 here), which moves the gradient by
-about 1 % (CD) and 4 % (CL), mostly at the trailing edge. The script therefore
-meshes once and keeps the mesh, which every mode and every later run reuses:
+about 1 % (CD) and 4 % (CL), mostly at the trailing edge. The test therefore
+uses two stored meshes, made once:
 
-- `figure_mesh.msh` (`--mesh=va`, the default): the mesh of the validated
-  figure, made by VA's own Gmsh code before AirfoilGmsh replaced it. VA can no
-  longer make it: keep it.
-- `figure_mesh_ag.msh` (`--mesh=ag`): the same mesh made with AirfoilGmsh
-  (below). Delete it to remesh.
+- `figure_mesh_ag.msh` (`--mesh=ag`, the default): the same mesh made with
+  AirfoilGmsh (below), with the side groups. Deleting it remeshes it on the
+  next run, which then needs `--update`.
+- `figure_mesh.msh` (`--mesh=va`): the mesh of the reference figure, made by
+  VA's own Gmsh code before AirfoilGmsh replaced it. VA can no longer make it:
+  keep it. It has only the group `airfoil`, so the per-side gradient of
+  phase 3 cannot use it; its baseline is the reference itself.
+
+## Baseline history
+
+| date | baseline | change |
+|---|---|---|
+| 2026-12-17 | `figure_ag_steady.csv`, `figure_ag_unsteady.csv` | first runs on the AirfoilGmsh mesh, phase 2 code (commit 338eef5) |
+| 2026-12-17 | `figure_ag_steady.csv` | rerun from the stored mesh, same code. The first steady run had generated the mesh in the same process, and differed from every later run by up to 2.7e-6 (CL; dCL 1.8e-6 in L2). Later runs, read from the stored file, agree bit for bit, in `Pkg.test()` and from the command line. No change at the precision of the tables above |
 
 ## The case
 
