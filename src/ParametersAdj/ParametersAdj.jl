@@ -15,6 +15,7 @@ export thickness_penalty_default
 export AirfoilNormals
 export AirfoilScalar
 export AirfoilModel
+export AdjFEProblem
 export MeshSize
 export AirfoilMesh
 export DesignBounds

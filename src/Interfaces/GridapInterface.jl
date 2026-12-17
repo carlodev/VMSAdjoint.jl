@@ -29,24 +29,6 @@ function boundary_outward_normals(model, tag::String)
     return _point_data(n_Γ.trian, Dict("n_Γ" => n_Γ))["n_Γ"]
 end
 
-"""
-    airfoil_boundary!(am::AirfoilModel, order::Int)
-
-Return `(dΓ, nΓ)` of the airfoil boundary, with `nΓ` pointing outward from the
-body, registering `:Γ/:dΓ/:nΓ` in `am.params` on first use. Single shared
-construction for the force computation, the sensitivity kernel and the solvers.
-"""
-function airfoil_boundary!(am::AirfoilModel, order::Int)
-    params = am.params
-    if !haskey(params, :dΓ)
-        Γ = BoundaryTriangulation(am.model; tags="airfoil")
-        updatekey(params, :Γ, Γ)
-        updatekey(params, :dΓ, Measure(Γ, 2 * order))
-        updatekey(params, :nΓ, -get_normal_vector(Γ)) # sign flip: Gridap normals point into the body
-    end
-    return params[:dΓ], params[:nΓ]
-end
-
 #############################################################################
 # Airfoil point/normal identification
 #############################################################################
@@ -127,17 +109,15 @@ function get_nodes_idx(model, AoA::Float64, tag::String)
     airfoil_points_top, idx_top_unique = with_le(airfoil_points_top, IDX_TOP_UNIQUE[idx_top])
     airfoil_points_bottom, idx_bottom_unique = with_le(airfoil_points_bottom, IDX_BOTTOM_UNIQUE[idx_bottom])
 
-    params = Dict(
-        :IDX_TOP_UNIQUE => idx_top_unique,
-        :IDX_BOTTOM_UNIQUE => idx_bottom_unique,
-        :IDX_TOP => IDX_TOP, :IDX_BOTTOM => IDX_BOTTOM)
+    surface = (; IDX_TOP_UNIQUE=idx_top_unique, IDX_BOTTOM_UNIQUE=idx_bottom_unique,
+        IDX_TOP, IDX_BOTTOM)
 
-    return airfoil_points_top, airfoil_points_bottom, params
+    return airfoil_points_top, airfoil_points_bottom, surface
 end
 
 "Airfoil outward normals split into top/bottom, in the ordering of `get_nodes_idx`."
-function get_normals(model, params, tag)
-    @unpack IDX_TOP, IDX_BOTTOM = params
+function get_normals(model, surface, tag)
+    (; IDX_TOP, IDX_BOTTOM) = surface
     normals = boundary_outward_normals(model, tag)
     return normals[IDX_TOP], normals[IDX_BOTTOM]
 end
@@ -148,13 +128,13 @@ function ParametersAdj.AirfoilModel(model, mcase::Airfoil; tag="airfoil")
     D == 2 || throw(ArgumentError(
         "3D meshes are not yet supported: mesh generation and airfoil surface " *
         "extraction are 2D-only (the solver and sensitivity kernels are dimension-generic)."))
-    nodesu, nodesl, params = get_nodes_idx(model, AoA, tag)
+    nodesu, nodesl, surface = get_nodes_idx(model, AoA, tag)
 
     ap = AirfoilPoints(getindex.(nodesu, 1), getindex.(nodesu, 2), getindex.(nodesl, 1), getindex.(nodesl, 2))
-    nu, nl = get_normals(model, params, tag)
+    nu, nl = get_normals(model, surface, tag)
     an = AirfoilNormals(map(n -> [n...], nu), map(n -> [n...], nl))
 
-    return AirfoilModel(ap, model, an, params)
+    return AirfoilModel(ap, model, an, surface, AdjFEProblem(model, mcase), Ref{Any}(nothing))
 end
 
 #############################################################################
@@ -169,7 +149,7 @@ normalized by the dynamic-pressure reference of `physicalp` (consistent with
 `compute_airfoil_coefficients`).
 """
 function get_aerodynamic_features(am::AirfoilModel, physicalp::PhysicalParameters, uh, ph; tag="airfoil")
-    @unpack IDX_TOP_UNIQUE, IDX_BOTTOM_UNIQUE = am.params
+    (; IDX_TOP_UNIQUE, IDX_BOTTOM_UNIQUE) = am.surface
     @unpack c, u_in_mag = physicalp
     q = 0.5 * c * u_in_mag^2
 
@@ -202,7 +182,7 @@ direction, so `cf < 0` marks reversed (separated) flow. Like
 where `|τ_w|` also picks up the spanwise shear.
 """
 function get_aerodynamic_features(am::AirfoilModel, physicalp::PhysicalParameters, uh; tag="airfoil")
-    @unpack IDX_TOP_UNIQUE, IDX_BOTTOM_UNIQUE = am.params
+    (; IDX_TOP_UNIQUE, IDX_BOTTOM_UNIQUE) = am.surface
     @unpack c, u_in, u_in_mag, ν = physicalp
     q = 0.5 * c * u_in_mag^2
 

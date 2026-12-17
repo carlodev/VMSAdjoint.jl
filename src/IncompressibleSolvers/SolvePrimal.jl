@@ -48,14 +48,9 @@ function tangential_normal_derivative(u, nΓ)
 end
 
 #############################################################################
-# Dimension-generic boundary-condition helpers
+# Dimension-generic boundary-condition helpers (the Dirichlet masks are in
+# Interfaces, next to the adjoint spaces of AdjFEProblem)
 #############################################################################
-
-"Dirichlet mask constraining every velocity component."
-full_mask(D::Int) = ntuple(_ -> true, D)
-
-"Dirichlet mask constraining only the wall-normal (y) component: free-slip lateral boundaries."
-wall_normal_mask(D::Int) = ntuple(i -> i == 2, D)
 
 """
     boundary_vector(vals, D)
@@ -94,11 +89,18 @@ end
 """
     solve_inc_primal(am, simcase, [filename,] timed::Symbol; uh0=nothing, ph0=nothing, linear_backend=:cpu, picard_iters=nothing)
 
-Solve the primal incompressible flow problem, `timed ∈ (:steady, :unsteady)`.
+Solve the primal incompressible flow problem, `timed ∈ (:steady, :unsteady)`, on
+the mesh of `am` (its [`AdjFEProblem`](@ref)).
 When `filename` is omitted it defaults to `"inc-primal-<timed>"`.
 `linear_backend ∈ (:cpu, :petsc, :block)` selects the linear solver (see [`linear_solver`](@ref)).
-Returns `(uh, ph)`; for `:unsteady` these are the time-averaged fields over
-`time_window`, and the full history is stored in `am.params[:UH]/[:PH]`.
+
+Returns a named tuple whose first two entries are the velocity and pressure,
+so `uh, ph = solve_inc_primal(...)` works for both:
+- `:steady`: `(; uh, ph, picard)`, with `picard` the last Picard increments
+  `(; rel_du, rel_dp, tol)`;
+- `:unsteady`: `(; uh, ph, history)`, with `uh, ph` the time averages over
+  `time_window` and `history = (; UH, PH)` the free values of every step, which
+  the unsteady adjoint needs (`solve_inc_adj(...; history)`).
 
 `picard_iters` overrides how many Picard sweeps the STEADY solver takes. It
 exists because the two solvers want opposite things from
@@ -115,9 +117,9 @@ end
 
 function solve_inc_primal(am::AirfoilModel, simcase::Airfoil, filename::String, timed::Symbol; uh0=nothing, ph0=nothing, linear_backend::Symbol=:cpu, picard_iters::Union{Nothing,Int}=nothing)
     if timed === :steady
-        solve_inc_primal_steady(am, simcase, filename, uh0, ph0, linear_backend, picard_iters)
+        solve_inc_primal_steady(am.problem, simcase, filename, uh0, ph0, linear_backend, picard_iters)
     elseif timed === :unsteady
-        solve_inc_primal_unsteady(am, simcase, filename, uh0, ph0, linear_backend)
+        solve_inc_primal_unsteady(am.problem, simcase, filename, uh0, ph0, linear_backend)
     else
         throw(ArgumentError("timed must be :steady or :unsteady, got :$timed"))
     end
@@ -151,49 +153,19 @@ Works for both plain and transient component spaces, since
 velocity_pressure_space(Vu, Qp, backend::Symbol) =
     MultiFieldFESpace([Vu, Qp]; style=multifield_style(backend))
 
-"""
-    setup_domain_measures!(am::AirfoilModel, order::Int)
-
-Register the volume triangulation/measure in `am.params` and return `(Ω, dΩ)`.
-"""
-function setup_domain_measures!(am::AirfoilModel, order::Int)
-    Ω = Triangulation(am.model)
-    dΩ = Measure(Ω, 2 * order)
-    updatekey(am.params, :Ω, Ω)
-    updatekey(am.params, :dΩ, dΩ)
-    return Ω, dΩ
-end
-
-"""
-    setup_shape_opt_spaces!(D, order, model, am)
-
-Register in `am.params` the geometric quantities needed by the shape-sensitivity
-kernel: interpolation space `VV0` and airfoil boundary measure/normal (via
-[`Interfaces.airfoil_boundary!`](@ref), shared with the force computation).
-"""
-function setup_shape_opt_spaces!(D::Int64, order::Int64, model, am::AirfoilModel)
-    reffe = ReferenceFE(lagrangian, VectorValue{D,Float64}, order)
-    VV0 = FESpace(model, reffe; conformity=:H1)
-
-    updatekey(am.params, :reffe, reffe)
-    updatekey(am.params, :VV0, VV0)
-    airfoil_boundary!(am, order)
-end
-
 #############################################################################
 # Steady solver
 #############################################################################
 
-function solve_inc_primal_steady(am::AirfoilModel, simcase::Airfoil, filename, uh00, ph00, linear_backend::Symbol=:cpu, picard_iters::Union{Nothing,Int}=nothing)
+function solve_inc_primal_steady(prob::AdjFEProblem, simcase::Airfoil, filename, uh00, ph00, linear_backend::Symbol=:cpu, picard_iters::Union{Nothing,Int}=nothing)
     D = space_dim(simcase)
-    order = fe_order(simcase)
+    (; order, Ω, dΩ) = prob
     (; u_in) = physical_params(simcase)
     (; matrix_freq_update) = solver_params(simcase)
     npicard = isnothing(picard_iters) ? matrix_freq_update : picard_iters
     npicard >= 1 || throw(ArgumentError("picard_iters must be >= 1, got $npicard"))
-    @unpack model = am
 
-    V, Q = create_primal_spaces(model, simcase)
+    V, Q = create_primal_spaces(prob.model, simcase)
 
     u0 = VectorValue(u_in...)
     u_walls = VectorValue(zeros(D)...)
@@ -201,18 +173,11 @@ function solve_inc_primal_steady(am::AirfoilModel, simcase::Airfoil, filename, u
     U = TrialFESpace(V, [u0, u0, u_walls])
     P = TrialFESpace(Q, [0.0])
 
-    updatekey(am.params, :U, U)
-    updatekey(am.params, :P, P)
-
     Y = velocity_pressure_space(V, Q, linear_backend)
     X = velocity_pressure_space(U, P, linear_backend)
 
-    setup_shape_opt_spaces!(D, order, model, am)
-    Ω, _ = setup_domain_measures!(am, order)
-
-    # built after the measures: the :block backend assembles a pressure Schur
-    # approximation over dΩ
-    ctx = solver_context(simcase, am.params, P, Q; transient=false)
+    # the :block backend assembles a pressure Schur approximation over dΩ
+    ctx = solver_context(simcase, dΩ, P, Q; transient=false)
     solver = LinearFESolver(linear_solver(linear_backend, ctx))
 
     uh = interpolate(u0, U)
@@ -231,7 +196,7 @@ function solve_inc_primal_steady(am::AirfoilModel, simcase::Airfoil, filename, u
     rel_du, rel_dp = Inf, Inf
     for i in 1:npicard
         uh_prev, ph_prev = uh, ph
-        @time uh, ph = solve_steady_primal(uh, ph, X, Y, simcase, am.params, solver)
+        @time uh, ph = solve_steady_primal(uh, ph, X, Y, simcase, prob, solver)
 
         rel_du = norm(get_free_dof_values(uh) .- get_free_dof_values(uh_prev)) / norm(get_free_dof_values(uh))
         rel_dp = norm(get_free_dof_values(ph) .- get_free_dof_values(ph_prev)) / norm(get_free_dof_values(ph))
@@ -247,20 +212,17 @@ function solve_inc_primal_steady(am::AirfoilModel, simcase::Airfoil, filename, u
               "has stalled rather than decayed, the steady state is likely unstable at this " *
               "operating point and Picard will not reach it however many sweeps it is given."
     end
-    updatekey(am.params, :picard_residual, (rel_du=rel_du, rel_dp=rel_dp, tol=picard_tol))
-
     if !isnothing(filename)
         writevtk(Ω, filename; nsubcells=order, cellfields=["uh" => uh, "ph" => ph])
     end
 
-    return uh, ph
+    return (; uh, ph, picard=(; rel_du, rel_dp, tol=picard_tol))
 end
 
-function solve_steady_primal(uh, ph, X, Y, simcase, params, solver)
+function solve_steady_primal(uh, ph, X, Y, simcase, prob::AdjFEProblem, solver)
     xh = interpolate([uh, ph], X)
 
-    updatekey(params, :uh, uh)
-    res, rhs = equations_primal(simcase, params, :steady)
+    res, rhs = equations_primal(simcase, prob, uh, :steady)
 
     op = AffineFEOperator(res, rhs, X, Y)
     Gridap.solve!(xh, solver, op)
@@ -273,17 +235,16 @@ end
 # Unsteady solver
 #############################################################################
 
-function solve_inc_primal_unsteady(am::AirfoilModel, simcase::Airfoil, filename, uh00, ph00, linear_backend::Symbol=:cpu)
+function solve_inc_primal_unsteady(prob::AdjFEProblem, simcase::Airfoil, filename, uh00, ph00, linear_backend::Symbol=:cpu)
     D = space_dim(simcase)
-    order = fe_order(simcase)
+    (; order, Ω, dΩ) = prob
     (; t0, tF, dt, time_window) = time_params(simcase)
     (; θ) = solver_params(simcase)
     (; u_in) = physical_params(simcase)
     (; vtu_interval) = export_params(simcase) # a .vtu every vtu_interval steps; 0: only the initial one
     (; matrix_freq_update) = solver_params(simcase) # rebuild+refactorize the operator every N steps
-    @unpack model = am
 
-    V, Q = create_primal_spaces(model, simcase)
+    V, Q = create_primal_spaces(prob.model, simcase)
 
     u0 = ConstantInTime(VectorValue(u_in...))
     u_walls = ConstantInTime(VectorValue(zeros(D)...))
@@ -294,9 +255,6 @@ function solve_inc_primal_unsteady(am::AirfoilModel, simcase::Airfoil, filename,
 
     Y = velocity_pressure_space(V, Q, linear_backend)
     X = velocity_pressure_space(U, P, linear_backend)
-
-    setup_shape_opt_spaces!(D, order, model, am)
-    Ω, _ = setup_domain_measures!(am, order)
 
     uh0 = interpolate(u0(0.0), U(0.0))
     ph0 = interpolate(p0(0.0), P(0.0))
@@ -312,8 +270,8 @@ function solve_inc_primal_unsteady(am::AirfoilModel, simcase::Airfoil, filename,
 
     xh0 = interpolate([uh0, ph0], X(t0))
 
-    updatekey(am.params, :uh, uh0)
-    updatekey(am.params, :ph, ph0)
+    # the velocity the operator is linearized about, advanced once per chunk
+    uh_lin = FEFunction(U(t0), copy(get_free_dof_values(uh0)))
 
     UH = [copy(uh0.free_values)]
     PH = [copy(ph0.free_values)]
@@ -322,21 +280,21 @@ function solve_inc_primal_unsteady(am::AirfoilModel, simcase::Airfoil, filename,
     # `filename` may carry a directory (iterate_fd passes "FD/FD_i")
     mkpath(joinpath(res_path, dirname(filename)))
 
-    ctx = solver_context(simcase, am.params, P, Q; transient=true)
+    ctx = solver_context(simcase, dΩ, P, Q; transient=true)
     lsolver = linear_solver(linear_backend, ctx)
 
-    # rebuilt once per chunk, around the linearization field currently in
-    # params[:uh]; `constant_forms` is what lets Gridap reuse the factorization
-    # for every step inside the chunk
+    # rebuilt once per chunk, around the current value of uh_lin;
+    # `constant_forms` is what lets Gridap reuse the factorization for every
+    # step inside the chunk
     make_operator = function ()
-        m, res, rhs = equations_primal(simcase, am.params, :unsteady)
+        m, res, rhs = equations_primal(simcase, prob, uh_lin, :unsteady)
         return TransientLinearFEOperator((res, m), rhs, X, Y; constant_forms=(true, true))
     end
 
     # advance the frozen linearization to the latest velocity state
     refresh! = function (_step, state)
         xh_state = FEFunction(X(t0), state)
-        copyto!(am.params[:uh].free_values, get_free_dof_values(first(xh_state)))
+        copyto!(get_free_dof_values(uh_lin), get_free_dof_values(first(xh_state)))
     end
 
     createpvd(filename) do pvd
@@ -358,14 +316,11 @@ function solve_inc_primal_unsteady(am::AirfoilModel, simcase::Airfoil, filename,
             on_step! = on_step!, refresh! = refresh!, label = "Primal")
     end
 
-    updatekey(am.params, :UH, UH)
-    updatekey(am.params, :PH, PH)
-
     avg_UH, avg_PH = time_average_fields(UH, PH, time_window, dt, t0)
     uh0.free_values .= avg_UH
     ph0.free_values .= avg_PH
 
-    return uh0, ph0
+    return (; uh=uh0, ph=ph0, history=(; UH, PH))
 end
 
 """

@@ -110,8 +110,9 @@ function f_and_∇f(w::Vector{Float64}, grad::Vector{Float64}, cache::SharedCach
     #Solve Primal, warm-started from the previous design's solution when the
     #DOF layout allows it (see set_free_values!)
     filename = "sol_$(iter)"
-    uh,ph = solve_inc_primal(am, vbcase, filename, timesol[1];
+    primal = solve_inc_primal(am, vbcase, filename, timesol[1];
         uh0=uh, ph0=ph, linear_backend=solver.linear_backend)
+    (; uh, ph) = primal
 
     #### extract results from primal solution: Cp (and Cf)
     PressureCoefficient = get_aerodynamic_features(am, physicalp, uh, ph)
@@ -124,14 +125,19 @@ function f_and_∇f(w::Vector{Float64}, grad::Vector{Float64}, cache::SharedCach
     
     #### Start Computing the Gradient ####
 
-    uhadj,phadj = solve_inc_adj(am, vbcase, adj_bc, "inc-adj-"*string( timesol[2]) *"-$iter", timesol[2], uh, ph;
-        linear_backend=solver.linear_backend, adj_transient_steps=solver.adj_transient_steps)
+    # the unsteady adjoint needs the primal history, and returns the wall-shear
+    # correlation the gradient uses instead of the product of uh and uhadj
+    adjoint = solve_inc_adj(am, vbcase, adj_bc, "inc-adj-"*string( timesol[2]) *"-$iter", timesol[2], uh, ph;
+        linear_backend=solver.linear_backend, adj_transient_steps=solver.adj_transient_steps,
+        history=get(primal, :history, nothing))
+    uhadj, phadj = adjoint.ϕu, adjoint.ϕp
 
     δ = solver.δ #0.0001
     shift = CSTweights(Int(Ndes/2), δ)
     shiftv =   vcat(shift) #[δ,δ,δ,δ,δ...., -δ,-δ,-δ,-δ,.....]
 
-    Ju,Jt = iterate_perturbation(shiftv,adesign,am, vbcase,solver, uh,uhadj )
+    Ju,Jt = iterate_perturbation(shiftv,adesign,am, vbcase,solver, uh,uhadj;
+        wall_shear_corr=get(adjoint, :wall_shear_corr, nothing))
     @info "Adjoint Gradient: $Ju"
     @info "Thickness Penalty Gradient: $Jt"
     grad[:] = Ju+Jt #update the gradients
@@ -176,7 +182,7 @@ function append_history_csv(file, sol::AdjSolution)
     end
 end
 
-function iterate_perturbation(shift::Vector{Float64}, adesign::AirfoilDesign, am::AirfoilModel, airfoil_case::Airfoil, solver::AdjSolver, uh,uhadj )
+function iterate_perturbation(shift::Vector{Float64}, adesign::AirfoilDesign, am::AirfoilModel, airfoil_case::Airfoil, solver::AdjSolver, uh,uhadj; wall_shear_corr=nothing)
     Ndes = length(shift)
     @unpack thick_penalty = solver
 
@@ -190,7 +196,8 @@ function iterate_perturbation(shift::Vector{Float64}, adesign::AirfoilDesign, am
         # `dh` is the exact mesh velocity for the sensitivity kernel
         am_tmp, dh = perturbed_airfoil_model(adesign, i, ss, am, airfoil_case, solver, "MeshPerturb")
 
-        Ji[i],Jthickness[i] = compute_sensitivity(am, am_tmp,adesign, i,ss, airfoil_case,thick_penalty, uh,uhadj; mesh_velocity=dh)
+        Ji[i],Jthickness[i] = compute_sensitivity(am, am_tmp,adesign, i,ss, airfoil_case,thick_penalty, uh,uhadj;
+            mesh_velocity=dh, wall_shear_corr=wall_shear_corr)
 
     end
 

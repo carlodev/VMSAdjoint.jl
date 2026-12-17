@@ -3,7 +3,7 @@
 #############################################################################
 #
 # Both the primal and the adjoint VMS systems are *linear* once the
-# linearization field `params[:uh]` is fixed, so the θ-method stage matrix
+# linearization field `uh` is fixed, so the θ-method stage matrix
 #
 #     A = M + θ·dt·K(uh)
 #
@@ -113,15 +113,14 @@ function march_frozen_theta(make_operator::Function, lsolver, X, xh0,
 end
 
 """
-    solver_context(simcase, params, P, Q; transient)
+    solver_context(simcase, dΩ, P, Q; transient)
 
 Build the [`SolverContext`](@ref) the `:block` backend needs. `τ = θ·dt` for a
 transient stage operator, `Inf` for a steady one.
 """
-function solver_context(simcase::Airfoil, params::Dict{Symbol,Any}, P, Q; transient::Bool)
+function solver_context(simcase::Airfoil, dΩ, P, Q; transient::Bool)
     (; ν) = physical_params(simcase)
     (; dt) = time_params(simcase)
     (; θ) = solver_params(simcase)
-    @unpack dΩ = params
     return SolverContext(P=P, Q=Q, dΩ=dΩ, ν=ν, τ=transient ? θ * dt : Inf)
 end

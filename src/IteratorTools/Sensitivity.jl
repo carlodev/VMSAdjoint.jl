@@ -1,22 +1,27 @@
 
 """
-    compute_sensitivity(am0, am1, adesign, IIDX, δ, simcase, thick_penalty, uh, uhadj)
+    compute_sensitivity(am0, am1, adesign, IIDX, δ, simcase, thick_penalty, uh, uhadj;
+                        mesh_velocity=nothing, wall_shear_corr=nothing)
 
 From the primal solution `uh` and the adjoint solution `uhadj`, compute the shape
 sensitivity of the (total-force) objective with respect to design parameter `IIDX`.
+Returns `(dJ, dpenalty)`.
 
 am0 :: AirfoilModel of the un-perturbed geometry
 am1 :: AirfoilModel of the perturbed geometry
 δ   :: signed perturbation of the design parameter
+
+`wall_shear_corr` is the time-averaged wall-shear correlation per side that the
+unsteady adjoint returns (`solve_inc_adj(:unsteady)`); without it the steady
+product of `uh` and `uhadj` is used (see [`compute_gradient`](@ref)).
 
 The two supported parametrizations (RBF and CST) differ *only* in how the normal
 mesh-deformation field is built; that part is dispatched through
 `deformation_normal_field`, while the actual gradient kernel lives in
 `compute_gradient`.
 """
-function compute_sensitivity(am0::AirfoilModel, am1::AirfoilModel, adesign::AirfoilDesign, IIDX::Int64, δ::Float64, simcase::Airfoil, thick_penalty::ThickPenalty, uh, uhadj; mesh_velocity=nothing)
+function compute_sensitivity(am0::AirfoilModel, am1::AirfoilModel, adesign::AirfoilDesign, IIDX::Int64, δ::Float64, simcase::Airfoil, thick_penalty::ThickPenalty, uh, uhadj; mesh_velocity=nothing, wall_shear_corr=nothing)
     (; ν) = physical_params(simcase)
-    @unpack nΓ, dΓ = am0.params
 
     physicalp = simcase.simulationp.physicalp
     C∞ = 0.5 * physicalp.c * physicalp.u_in_mag^2  # force-coefficient reference; must match ObjectiveFunctions.q
@@ -24,11 +29,16 @@ function compute_sensitivity(am0::AirfoilModel, am1::AirfoilModel, adesign::Airf
     # `mesh_velocity` is the volume displacement field produced by the
     # mesh-deformation path; when present it IS the mesh velocity (up to the
     # 1/δ scaling) and needs no parametrization-specific reconstruction.
-    v_field_corr = isnothing(mesh_velocity) ?
-                   deformation_normal_field(adesign, IIDX, am0, am1, δ, simcase) :
-                   deformation_normal_field(mesh_velocity, nΓ, δ)
+    normal_velocity(nΓ) = isnothing(mesh_velocity) ?
+                          deformation_normal_field(adesign, IIDX, am0, am1, δ, simcase, nΓ) :
+                          deformation_normal_field(mesh_velocity, nΓ, δ)
 
-    return compute_gradient(uh, uhadj, ν, nΓ, dΓ, am0, am1, δ, thick_penalty, v_field_corr, C∞)
+    J_sens = compute_gradient(am0.problem.sides, uh, uhadj, ν, normal_velocity, wall_shear_corr, C∞)
+
+    # thickness-constraint penalty gradient (finite difference between the two designs)
+    Jp = compute_∇penalty(am0, am1, δ, thick_penalty)
+
+    return J_sens, Jp
 end
 
 """
@@ -46,14 +56,21 @@ the surface perturbation (RBF) is needed, and it is parametrization-independent.
 deformation_normal_field(dh, nΓ, δ::Float64) = (dh ⋅ nΓ) / δ
 
 
-"""
-    deformation_normal_field(adesign, IIDX, am0, am1, δ, simcase)
+"Vector Lagrangian space of the solution order on the mesh of `am`, and its reference FE."
+function vector_space(am::AirfoilModel, simcase::Airfoil)
+    reffe = ReferenceFE(lagrangian, VectorValue{space_dim(simcase),Float64}, am.problem.order)
+    return FESpace(am.model, reffe; conformity=:H1), reffe
+end
 
-Normal component (δβ) on the airfoil boundary of the mesh-deformation velocity
-induced by perturbing design parameter `IIDX`. One method per parametrization.
 """
-function deformation_normal_field(::AirfoilCSTDesign, IIDX::Int64, am0::AirfoilModel, am1::AirfoilModel, δ::Float64, simcase::Airfoil)
-    @unpack VV0, nΓ, reffe = am0.params
+    deformation_normal_field(adesign, IIDX, am0, am1, δ, simcase, nΓ)
+
+Normal component (δβ) on a side of the airfoil, of outward normal `nΓ`, of the
+mesh-deformation velocity induced by perturbing design parameter `IIDX`. One
+method per parametrization.
+"""
+function deformation_normal_field(::AirfoilCSTDesign, IIDX::Int64, am0::AirfoilModel, am1::AirfoilModel, δ::Float64, simcase::Airfoil, nΓ)
+    VV0, reffe = vector_space(am0, simcase)
 
     fx(x) = x
     m0 = get_free_dof_values(interpolate_everywhere(fx, VV0))          # node positions, un-perturbed mesh
@@ -66,9 +83,9 @@ function deformation_normal_field(::AirfoilCSTDesign, IIDX::Int64, am0::AirfoilM
 end
 
 
-function deformation_normal_field(rbfd::RBFDesign, IIDX::Int64, am0::AirfoilModel, am1::AirfoilModel, δ::Float64, simcase::Airfoil)
+function deformation_normal_field(rbfd::RBFDesign, IIDX::Int64, am0::AirfoilModel, am1::AirfoilModel, δ::Float64, simcase::Airfoil, nΓ)
     (; AoA) = mesh_params(simcase).meshinfo
-    @unpack VV0, nΓ = am0.params
+    VV0, _ = vector_space(am0, simcase)
 
     # RBF control points live on the 2D airfoil section (see the 2D guard in AirfoilModel)
     top_cp(n::VectorValue{2,Float64})    = n[2] > 0 ? VectorValue(0.0,  1.0) : VectorValue(0.0, 0.0)
@@ -100,41 +117,39 @@ end
 
 
 """
-    compute_gradient(uh, uhadj, ν, nΓ, dΓ, am0, am1, δ, thick_penalty, v_field_corr, C∞)
+    compute_gradient(sides, uh, uhadj, ν, normal_velocity, wall_shear_corr, C∞)
 
 Higher-derivative-free surface sensitivity (Sorgiovanni 2016, Eq. 3.78 / Castro et al.,
-Total-Force LFA):
+Total-Force LFA), summed over the sides `s` of the airfoil (SVMS `WallForce`s,
+`tag => w`, with the measure `w.dΓ` and the outward normal `w.n_Γ`):
 
-    dJ/dβ = (1/C∞) ∫_Γ  ν S δβ  dΓ ,   S = ⟨∂ₙᵗv ⋅ ∂ₙᵗψ⟩
+    dJ/dβ = (1/C∞) Σ_s ∫_{Γ_s}  ν S δβ  dΓ ,   S = ⟨∂ₙᵗv ⋅ ∂ₙᵗψ⟩
 
-with v = primal velocity (uh), ψ = adjoint velocity (uhadj), δβ = `v_field_corr`
-the normal mesh displacement, and ∂ₙᵗ the tangential wall-shear operator
-[`tangential_normal_derivative`](@ref) — dimension-independent replacement of the
-former 2D tangent-based kernel (∂v_t/∂n)(∂ψ_t/∂n), to which it is identical in 2D.
+with v = primal velocity (uh), ψ = adjoint velocity (uhadj), δβ =
+`normal_velocity(n_Γ)` the normal mesh displacement, and ∂ₙᵗ the tangential
+wall-shear operator [`tangential_normal_derivative`](@ref) — dimension-independent
+replacement of the former 2D tangent-based kernel (∂v_t/∂n)(∂ψ_t/∂n), to which it
+is identical in 2D.
 
 - Steady / averaged flow: S is the instantaneous product ∂ₙᵗv ⋅ ∂ₙᵗψ.
 - Unsteady flow: the unsteady adjoint solver builds the *time-averaged product*
   ⟨∂ₙᵗv ⋅ ∂ₙᵗψ⟩ (which keeps the primal–adjoint covariance term that a
-  product of time-averages would drop — see Srinath & Mittal, JCP 2010, Eq. 12) and
-  stores it in `am0.params[:wall_shear_corr]`. When present, it is used directly.
+  product of time-averages would drop — see Srinath & Mittal, JCP 2010, Eq. 12)
+  and returns it per side tag, `wall_shear_corr`. When given, it is used directly.
 
 `C∞` is passed explicitly (previously hard-coded as the factor 2, valid only for
 c = u∞ = 1). The kernel returns the same value as before when C∞ = 0.5.
 """
-function compute_gradient(uh, uhadj, ν, nΓ, dΓ, am0, am1, δ, thick_penalty, v_field_corr, C∞)
-    ∂ₙᵗ(u) = tangential_normal_derivative(u, nΓ)
-
-    # unsteady: time-averaged wall-shear correlation built by the adjoint solver;
-    # steady: instantaneous product of the two supplied fields.
-    S = get(am0.params, :wall_shear_corr, nothing)
-    wall_shear = isnothing(S) ? ∂ₙᵗ(uh) ⋅ ∂ₙᵗ(uhadj) : S
-
-    J_sens = (1 / C∞) * sum(∫(ν * wall_shear * v_field_corr)dΓ)
-
-    # thickness-constraint penalty gradient (finite difference between the two designs)
-    Jp = compute_∇penalty(am0, am1, δ, thick_penalty)
-
-    return J_sens, Jp
+function compute_gradient(sides, uh, uhadj, ν, normal_velocity, wall_shear_corr, C∞)
+    J = 0.0
+    for (tag, w) in sides
+        ∂ₙᵗ(u) = tangential_normal_derivative(u, w.n_Γ)
+        # unsteady: time-averaged wall-shear correlation built by the adjoint solver;
+        # steady: instantaneous product of the two supplied fields.
+        wall_shear = isnothing(wall_shear_corr) ? ∂ₙᵗ(uh) ⋅ ∂ₙᵗ(uhadj) : wall_shear_corr[tag]
+        J += sum(∫(ν * wall_shear * normal_velocity(w.n_Γ))w.dΓ)
+    end
+    return (1 / C∞) * J
 end
 
 

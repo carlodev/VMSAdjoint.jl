@@ -3,6 +3,7 @@ using Gridap
 
 using Parameters
 using VMSAdjoint.Interfaces
+using VMSAdjoint.ParametersAdj: AdjFEProblem
 using SegregatedVMSSolver
 using SegregatedVMSSolver.ParametersDef
 using SegregatedVMSSolver.Equations

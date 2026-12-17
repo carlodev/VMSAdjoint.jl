@@ -19,17 +19,16 @@ using Gridap.CellData: get_cell_measure
 using VMSAdjoint.ParametersAdj
 using SegregatedVMSSolver.ParametersDef
 using SegregatedVMSSolver.Equations
+import SegregatedVMSSolver
+using SegregatedVMSSolver: WallForce
 
-export updatekey
-export verifykey
-include("ParamsInterfaces.jl")
+include("AdjFEProblem.jl")
 
 export create_msh
 export rotate_points
 include("GmshInterfaceUnified.jl")
 
 export get_aerodynamic_features
-export airfoil_boundary!
 include("GridapInterface.jl")
 
 export deform_airfoil_mesh

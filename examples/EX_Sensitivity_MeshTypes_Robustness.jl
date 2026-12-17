@@ -76,15 +76,19 @@ am    = AirfoilModel(model, airfoil_case)
 
 
 
-# primal
-uh, ph = solve_inc_primal(am, airfoil_case, "primal_$tag", timesol[1])
+# primal (for :unsteady it also returns the history the unsteady adjoint needs)
+primal = solve_inc_primal(am, airfoil_case, "primal_$tag", timesol[1])
+(; uh, ph) = primal
 
     # objective value + adjoint boundary condition
     fval, CDCL = obj_fun(am, airfoil_case, uh, ph, thick_penalty, J)
     adj_bc     = -dJobj_fun(J, CDCL)
 
-    # adjoint (for :unsteady this also stores the wall-shear correlation in am.params)
-    uhadj, phadj = solve_inc_adj(am, airfoil_case, adj_bc, "adj_$tag", timesol[2], uh, ph)
+    # adjoint (for :unsteady it also returns the wall-shear correlation the gradient uses)
+    adjoint = solve_inc_adj(am, airfoil_case, adj_bc, "adj_$tag", timesol[2], uh, ph;
+        history = get(primal, :history, nothing))
+    uhadj, phadj = adjoint.ϕu, adjoint.ϕp
+    wall_shear_corr = get(adjoint, :wall_shear_corr, nothing)
 
     # sensitivity for every design parameter
     Ndes   = length(get_DesignParameters(rbfd))
@@ -93,7 +97,8 @@ uh, ph = solve_inc_primal(am, airfoil_case, "primal_$tag", timesol[1])
     for (i, ss) in enumerate(shiftv)
         model_tmp = generate_model(rbfd, i, ss, meshinfo, physicalp, "MeshPerturb_$tag")
         am_tmp    = AirfoilModel(model_tmp, airfoil_case)
-        Jsens, _  = compute_sensitivity(am, am_tmp, rbfd, i, ss, airfoil_case, thick_penalty, uh, uhadj)
+        Jsens, _  = compute_sensitivity(am, am_tmp, rbfd, i, ss, airfoil_case, thick_penalty, uh, uhadj;
+                                        wall_shear_corr)
         grad[i]   = Jsens
     end
 

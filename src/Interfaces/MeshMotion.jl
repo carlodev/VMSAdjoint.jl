@@ -176,8 +176,7 @@ end
 
 Assemble and factorize the mesh-motion operator of `model`. The result is
 independent of any particular design perturbation and is meant to be built once
-per baseline mesh and cached in `am.params[:mesh_motion]` (see
-[`mesh_motion_cache!`](@ref)).
+per baseline mesh and cached in `am.mesh_motion` (see [`mesh_motion_cache!`](@ref)).
 """
 function mesh_motion_cache(model, D::Int, χ::Float64=1.0; solver=LUSolver())
     reffe1 = ReferenceFE(lagrangian, VectorValue{D,Float64}, 1)
@@ -206,14 +205,14 @@ end
 """
     mesh_motion_cache!(am::AirfoilModel, D, χ=1.0)
 
-Return the [`MeshMotionCache`](@ref) of `am`, building and registering it in
-`am.params[:mesh_motion]` on first use.
+Return the [`MeshMotionCache`](@ref) of `am`, building it and storing it in
+`am.mesh_motion` on first use.
 """
 function mesh_motion_cache!(am::AirfoilModel, D::Int, χ::Float64=1.0)
-    if !haskey(am.params, :mesh_motion)
-        updatekey(am.params, :mesh_motion, mesh_motion_cache(am.model, D, χ))
+    if isnothing(am.mesh_motion[])
+        am.mesh_motion[] = mesh_motion_cache(am.model, D, χ)
     end
-    return am.params[:mesh_motion]
+    return am.mesh_motion[]::MeshMotionCache
 end
 
 """

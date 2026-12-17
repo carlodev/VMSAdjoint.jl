@@ -67,21 +67,20 @@ function run_figure_case(mode::Symbol, workdir)
     (; rbfd, physicalp, meshinfo, case) = figure_case(mode)
     cd(workdir) do
         am = AirfoilModel(figure_model(rbfd, meshinfo, physicalp), case)
-        uh, ph = mode === :steady ? solve_inc_primal(am, case, :steady; picard_iters=200) :
+        primal = mode === :steady ? solve_inc_primal(am, case, :steady; picard_iters=200) :
                  solve_inc_primal(am, case, :unsteady)
+        (; uh, ph) = primal
         _, (CD, CL) = obj_fun(am, case, uh, ph, ThickPenalty(), first)
 
-        uh_mean = copy(uh.free_values)
         gradient(bc) = begin
-            # the unsteady adjoint stores its wall-shear correlation in am.params,
-            # and compute_gradient uses it whenever it is there
-            delete!(am.params, :wall_shear_corr)
-            ψ, _ = solve_inc_adj(am, case, bc, mode, uh, ph)
-            uh.free_values .= uh_mean   # the unsteady adjoint overwrites the primal mean
+            # unsteady: the adjoint needs the primal history, and its wall-shear
+            # correlation replaces the product of uh and the adjoint in the gradient
+            adjoint = solve_inc_adj(am, case, bc, mode, uh, ph; history=get(primal, :history, nothing))
+            S = get(adjoint, :wall_shear_corr, nothing)
             # RBF path: the normal velocity comes from the design, so the perturbed
             # model is not needed (am stands in for it; it only feeds the inactive penalty)
-            [first(compute_sensitivity(am, am, rbfd, i, 1e-4, case, ThickPenalty(), uh, ψ))
-             for i in eachindex(design_parameters(rbfd))]
+            [first(compute_sensitivity(am, am, rbfd, i, 1e-4, case, ThickPenalty(), uh, adjoint.ϕu;
+                wall_shear_corr=S)) for i in eachindex(design_parameters(rbfd))]
         end
         (; CD, CL, dCD=gradient([-1.0, 0.0]), dCL=gradient([0.0, -1.0]))
     end

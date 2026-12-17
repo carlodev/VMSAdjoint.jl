@@ -5,7 +5,9 @@ using SegregatedVMSSolver.ParametersDef
 using VMSAdjoint
 using VMSAdjoint.Equations
 using VMSAdjoint.Interfaces
+using VMSAdjoint.Interfaces: full_mask, wall_normal_mask
 using VMSAdjoint.ParametersAdj
+using SegregatedVMSSolver: WallForce
 
 using Gridap
 using Gridap.Algebra

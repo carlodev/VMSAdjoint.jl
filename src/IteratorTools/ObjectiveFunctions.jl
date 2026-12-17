@@ -16,16 +16,22 @@ function compute_airfoil_forces(uh::SingleFieldFEFunction, ph::SingleFieldFEFunc
 end
 
 """
-    compute_airfoil_coefficients(uh, ph, nΓ, dΓ, physicalp)
+    compute_airfoil_coefficients(uh, ph, sides, physicalp)
 
-Normalize the airfoil forces by the dynamic-pressure reference, obtaining `(CD, CL)`.
+Drag and lift summed over the `sides` of the airfoil (SVMS `WallForce`s, as in
+`AdjFEProblem.sides`), normalized by the dynamic-pressure reference: `(CD, CL)`.
+
+SVMS's `wall_force` computes the same integrals but reduces over the parts of a
+distributed model only, so the serial models of today use
+[`compute_airfoil_forces`](@ref) on each side's measure and normal.
 """
-function compute_airfoil_coefficients(uh::SingleFieldFEFunction, ph::SingleFieldFEFunction, nΓ::OperationCellField, dΓ::GenericMeasure, physicalp::PhysicalParameters)
+function compute_airfoil_coefficients(uh::SingleFieldFEFunction, ph::SingleFieldFEFunction, sides, physicalp::PhysicalParameters)
     @unpack c, u_in_mag, ν = physicalp
 
     q = 0.5 * c * u_in_mag^2 # dynamic pressure reference C∞ (ρ=1); must match compute_gradient
 
-    D, L = compute_airfoil_forces(uh, ph, nΓ, dΓ, ν)
+    forces = [compute_airfoil_forces(uh, ph, w.n_Γ, w.dΓ, ν) for w in values(sides)]
+    D, L = sum(first, forces), sum(last, forces)
     CD = D / q
     CL = L / q
 
@@ -41,13 +47,10 @@ Value of the objective function `fun([CD, CL])`, augmented with the
 minimum-thickness penalty. Returns `(fitness + penalty, [CD, CL])`.
 """
 function obj_fun(am::AirfoilModel, vbcase::Airfoil, uh, ph, thick_penalty::ThickPenalty, fun::Function)
-    order = fe_order(vbcase)
     @unpack thickness_penalty, valid = thick_penalty
 
-    dΓ, nΓ = airfoil_boundary!(am, order)
-
     physicalp = vbcase.simulationp.physicalp
-    CD, CL = compute_airfoil_coefficients(uh, ph, nΓ, dΓ, physicalp)
+    CD, CL = compute_airfoil_coefficients(uh, ph, am.problem.sides, physicalp)
 
     thick_pen = valid ? thickness_penalty(interpolate_points_x(am)) : 0.0
     fitnessval = fun([CD, CL])

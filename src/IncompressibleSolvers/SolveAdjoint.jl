@@ -4,77 +4,66 @@
 
 """
     solve_inc_adj(am, simcase, d_bc, [filename,] timed::Symbol, uh, ph;
-                  linear_backend=:cpu, adj_transient_steps=10)
+                  linear_backend=:cpu, adj_transient_steps=10, history=nothing)
 
-Solve the adjoint problem, `timed ∈ (:steady, :unsteady)`, with airfoil
-Dirichlet value `d_bc = -dJ/d[CD,CL]` and primal solution `(uh, ph)`.
+Solve the adjoint problem, `timed ∈ (:steady, :unsteady)`, on the mesh of `am`
+(its [`AdjFEProblem`](@ref)), with airfoil Dirichlet value `d_bc = -dJ/d[CD,CL]`
+and primal solution `(uh, ph)`.
 When `filename` is omitted it defaults to `"inc-adj-<timed>"`.
 `linear_backend ∈ (:cpu, :petsc, :block)` selects the linear solver (see [`linear_solver`](@ref)).
-Returns the adjoint fields `(ϕu, ϕp)`; for `:unsteady` these are time-averaged,
-and the time-averaged wall-shear correlation is stored in `am.params[:wall_shear_corr]`.
 
-`adj_transient_steps` is how many time steps of adjoint start-up transient are
-discarded from the averaging (see [`solve_inc_adj_unsteady`](@ref)); it is
-ignored by the steady solver.
+Returns a named tuple whose first two entries are the adjoint velocity and
+pressure, so `ϕu, ϕp = solve_inc_adj(...)` works for both:
+- `:steady`: `(; ϕu, ϕp)`;
+- `:unsteady`: `(; ϕu, ϕp, wall_shear_corr)`, with `ϕu, ϕp` time averages and
+  `wall_shear_corr` the time-averaged wall-shear correlation per side tag, which
+  the gradient needs (`compute_sensitivity(...; wall_shear_corr)`).
+
+`:unsteady` needs `history`, the primal history that `solve_inc_primal(:unsteady)`
+returns. `adj_transient_steps` is how many time steps of adjoint start-up
+transient are discarded from the averaging (see [`solve_inc_adj_unsteady`](@ref));
+the steady solver ignores it and `history`.
 """
-function solve_inc_adj(am::AirfoilModel, simcase::Airfoil, d_bc::Vector{Float64}, timed::Symbol, uh, ph; linear_backend::Symbol=:cpu, adj_transient_steps::Int=10)
-    solve_inc_adj(am, simcase, d_bc, "inc-adj-$timed", timed, uh, ph; linear_backend=linear_backend, adj_transient_steps=adj_transient_steps)
+function solve_inc_adj(am::AirfoilModel, simcase::Airfoil, d_bc::Vector{Float64}, timed::Symbol, uh, ph; linear_backend::Symbol=:cpu, adj_transient_steps::Int=10, history=nothing)
+    solve_inc_adj(am, simcase, d_bc, "inc-adj-$timed", timed, uh, ph; linear_backend=linear_backend, adj_transient_steps=adj_transient_steps, history=history)
 end
 
-function solve_inc_adj(am::AirfoilModel, simcase::Airfoil, d_bc::Vector{Float64}, filename::String, timed::Symbol, uh, ph; linear_backend::Symbol=:cpu, adj_transient_steps::Int=10)
+function solve_inc_adj(am::AirfoilModel, simcase::Airfoil, d_bc::Vector{Float64}, filename::String, timed::Symbol, uh, ph; linear_backend::Symbol=:cpu, adj_transient_steps::Int=10, history=nothing)
     if timed === :steady
-        solve_inc_adj_steady(am, simcase, d_bc, filename, uh, ph, linear_backend)
+        solve_inc_adj_steady(am.problem, simcase, d_bc, filename, uh, ph, linear_backend)
     elseif timed === :unsteady
-        solve_inc_adj_unsteady(am, simcase, d_bc, filename, uh, ph, linear_backend, adj_transient_steps)
+        isnothing(history) && throw(ArgumentError(
+            "the unsteady adjoint needs the primal history: pass `history`, as returned " *
+            "by solve_inc_primal(am, simcase, :unsteady)"))
+        solve_inc_adj_unsteady(am.problem, simcase, d_bc, filename, uh, ph, history, linear_backend, adj_transient_steps)
     else
         throw(ArgumentError("timed must be :steady or :unsteady, got :$timed"))
     end
 end
 
 #############################################################################
-# Spaces and measures
-#############################################################################
-
-function create_adjoint_spaces(model, simcase::Airfoil)
-    order = fe_order(simcase)
-    D = space_dim(simcase)
-    reffe_u_adj = ReferenceFE(lagrangian, VectorValue{D,Float64}, order)
-    V_adj = TestFESpace(model, reffe_u_adj, conformity=:H1,
-        dirichlet_tags=["airfoil", "outlet", "limits"],
-        dirichlet_masks=[full_mask(D), full_mask(D), wall_normal_mask(D)])
-    reffe_p_adj = ReferenceFE(lagrangian, Float64, order)
-    Q_adj = TestFESpace(model, reffe_p_adj, conformity=:H1, dirichlet_tags="inlet")
-
-    return V_adj, Q_adj
-end
-
-#############################################################################
 # Steady solver
 #############################################################################
 
-function solve_inc_adj_steady(am::AirfoilModel, simcase::Airfoil, d_boundary::Vector{Float64}, filename, uh, ph, linear_backend::Symbol=:cpu)
-    @unpack params, model = am
-    @unpack Ω = params
-    order = fe_order(simcase)
+function solve_inc_adj_steady(prob::AdjFEProblem, simcase::Airfoil, d_boundary::Vector{Float64}, filename, uh, ph, linear_backend::Symbol=:cpu)
+    (; order, Ω, dΩ) = prob
     D = space_dim(simcase)
 
-    V_adj, Q_adj = create_adjoint_spaces(model, simcase)
+    V_adj, Q_adj = prob.V, prob.Q
     @info "Solving Steady Adjoint, airfoil boundary condition: $d_boundary"
 
     u_zero = VectorValue(zeros(D)...)
+    # values in the order of the Dirichlet tags of prob.V: airfoil, outlet, limits
     U_adj = TrialFESpace(V_adj, [boundary_vector(d_boundary, D), u_zero, u_zero])
     P_adj = TrialFESpace(Q_adj, 0.0)
 
     Y_adj = velocity_pressure_space(V_adj, Q_adj, linear_backend)
     X_adj = velocity_pressure_space(U_adj, P_adj, linear_backend)
 
-    updatekey(params, :uh, uh)
-    updatekey(params, :ph, ph)
-
-    res_adj, rhs_adj = equations_adjoint(simcase, params, :steady)
+    res_adj, rhs_adj = equations_adjoint(simcase, prob, uh, :steady)
     op_adj = AffineFEOperator(res_adj, rhs_adj, X_adj, Y_adj)
 
-    ctx = solver_context(simcase, params, P_adj, Q_adj; transient=false)
+    ctx = solver_context(simcase, dΩ, P_adj, Q_adj; transient=false)
     solver = LinearFESolver(linear_solver(linear_backend, ctx))
     ϕu, ϕp = Gridap.solve(solver, op_adj)
 
@@ -87,7 +76,7 @@ function solve_inc_adj_steady(am::AirfoilModel, simcase::Airfoil, d_boundary::Ve
             cellfields=["phi-u" => ϕu, "phi-p" => ϕp, "uh" => uh, "ph" => ph])
     end
 
-    return ϕu, ϕp
+    return (; ϕu, ϕp)
 end
 
 #############################################################################
@@ -95,7 +84,7 @@ end
 #############################################################################
 
 """
-    solve_inc_adj_unsteady(am, simcase, d_boundary, filename, uh, ph,
+    solve_inc_adj_unsteady(prob, simcase, d_boundary, filename, uh, ph, history,
                            linear_backend=:cpu, adj_transient_steps=10)
 
 Unsteady adjoint solve. The adjoint marches BACKWARD in physical time, so its
@@ -109,26 +98,30 @@ long the adjoint takes to forget its terminal condition depends on the flow and
 the discretization. Sweep it (together with the primal averaging window) before
 trusting an unsteady gradient — a gradient that moves when it changes is
 windowed rather than converged.
+
+The operator is linearized, chunk by chunk, about primal snapshots of
+`history.UH`, copied into a field of its own: `uh`, the primal mean, is not
+modified.
 """
-function solve_inc_adj_unsteady(am::AirfoilModel, simcase::Airfoil, d_boundary::Vector{Float64}, filename, uh, ph, linear_backend::Symbol=:cpu, adj_transient_steps::Int=10)
+function solve_inc_adj_unsteady(prob::AdjFEProblem, simcase::Airfoil, d_boundary::Vector{Float64}, filename, uh, ph, history, linear_backend::Symbol=:cpu, adj_transient_steps::Int=10)
     adj_transient_steps >= 0 || throw(ArgumentError(
         "adj_transient_steps must be non-negative, got $adj_transient_steps"))
-    @unpack params, model = am
     D = space_dim(simcase)
-    order = fe_order(simcase)
+    (; order, Ω, dΩ) = prob
     (; t0, tF, dt, time_window) = time_params(simcase)
     (; θ) = solver_params(simcase)
     (; vtu_interval) = export_params(simcase) # a .vtu every vtu_interval steps; 0: only the initial one
     (; matrix_freq_update) = solver_params(simcase) # rebuild+refactorize the operator every N steps
-    @unpack Ω, UH = params
+    (; UH) = history
 
-    V_adj, Q_adj = create_adjoint_spaces(model, simcase)
+    V_adj, Q_adj = prob.V, prob.Q
     @info "Solving Unsteady Adjoint, airfoil boundary condition: $d_boundary"
 
     u0 = ConstantInTime(boundary_vector(d_boundary, D))
     u_walls = ConstantInTime(VectorValue(zeros(D)...))
     p0 = ConstantInTime(0.0)
 
+    # values in the order of the Dirichlet tags of prob.V: airfoil, outlet, limits
     U_adj = TransientTrialFESpace(V_adj, [u0, u_walls, u_walls])
     P_adj = TransientTrialFESpace(Q_adj, p0)
 
@@ -163,21 +156,26 @@ function solve_inc_adj_unsteady(am::AirfoilModel, simcase::Airfoil, d_boundary::
     # that feeds straight into the sensitivity. Validate a production
     # `matrix_freq_update` against `matrix_freq_update = 1` on one design before
     # trusting the gradient (see `march_frozen_theta`).
+    #
+    # The linearization field is a copy on the primal's trial space: writing
+    # the snapshots into `uh` itself would overwrite the primal mean the caller
+    # holds.
+    uh_lin = FEFunction(get_fe_space(uh), copy(get_free_dof_values(uh)))
     set_linearization! = function (steps_done::Int)
         nnext = min(matrix_freq_update, (t_length - 1) - steps_done)
         nnext <= 0 && return nothing
         idx_mid = t_length - (steps_done + (nnext + 1) ÷ 2)
         idx_mid = clamp(idx_mid, 1, length(UH))
-        copyto!(params[:uh].free_values, UH[idx_mid])
+        copyto!(get_free_dof_values(uh_lin), UH[idx_mid])
         return nothing
     end
     set_linearization!(0)
 
-    ctx = solver_context(simcase, params, P_adj, Q_adj; transient=true)
+    ctx = solver_context(simcase, dΩ, P_adj, Q_adj; transient=true)
     lsolver = linear_solver(linear_backend, ctx)
 
     make_operator = function ()
-        m_adj, res_adj, rhs_adj = equations_adjoint(simcase, params, :unsteady)
+        m_adj, res_adj, rhs_adj = equations_adjoint(simcase, prob, uh_lin, :unsteady)
         return TransientLinearFEOperator((res_adj, m_adj), rhs_adj, X_adj, Y_adj;
             constant_forms=(true, true))
     end
@@ -222,22 +220,22 @@ function solve_inc_adj_unsteady(am::AirfoilModel, simcase::Airfoil, d_boundary::
     uh0_adj.free_values .= avg_UH_ADJ
     ph0_adj.free_values .= avg_PH_ADJ
 
-    store_wall_shear_correlation!(am, simcase, U_adj(0.0), UH, UH_ADJ, time_vec, adj_transient_steps)
+    wall_shear_corr = wall_shear_correlation(prob, simcase, U_adj(0.0), UH, UH_ADJ, time_vec, adj_transient_steps)
 
-    return uh0_adj, ph0_adj
+    return (; ϕu=uh0_adj, ϕp=ph0_adj, wall_shear_corr)
 end
 
 """
-    store_wall_shear_correlation!(am, simcase, Uadj0, UH, UH_ADJ, time_vec, adj_transient_steps=10)
+    wall_shear_correlation(prob, simcase, Uadj0, UH, UH_ADJ, time_vec, adj_transient_steps=10)
 
 Covariance-correct unsteady sensitivity seed (Srinath & Mittal, JCP 2010).
 
 Builds the time-AVERAGED wall-shear product `S = ⟨(∂v_t/∂n)(∂ψ_t/∂n)⟩` over the
 physical averaging window, pairing primal `v(t)` and adjoint `ψ(t)` at the SAME
-physical time, and stores it in `am.params[:wall_shear_corr]`. Storing `S`
-(rather than multiplying the two time-averaged fields) keeps the primal–adjoint
-covariance term; `compute_gradient` then only needs `∫_Γ ν S δβ dΓ` per design
-parameter.
+physical time, on each side of `prob.sides`, and returns it as a `Dict`
+tag => `S`. Keeping `S` (rather than multiplying the two time-averaged fields)
+keeps the primal–adjoint covariance term; the gradient then only needs
+`∫_Γ ν S δβ dΓ` per design parameter.
 
 The primal is rebuilt on the test space (airfoil no-slip ⇒ homogeneous Dirichlet),
 the adjoint on the trial space at t=0 (airfoil Dirichlet constant in time).
@@ -249,13 +247,18 @@ parametric type that Julia specializes from scratch — and the tree is then
 re-evaluated once per design parameter inside `sensitivity_loop`. At the window
 lengths this paper uses (`N ≈ 500`) that does not terminate in practical time.
 """
-function store_wall_shear_correlation!(am::AirfoilModel, simcase::Airfoil, Uadj0, UH, UH_ADJ, time_vec, adj_transient_steps::Int=10)
-    @unpack params, model = am
-    @unpack nΓ, Γ, dΓ = params
-    order = fe_order(simcase)
+function wall_shear_correlation(prob::AdjFEProblem, simcase::Airfoil, Uadj0, UH, UH_ADJ, time_vec, adj_transient_steps::Int=10)
+    V_prim, _ = create_primal_spaces(prob.model, simcase)
+    return Dict(tag => wall_shear_correlation(w, prob.order, simcase, V_prim, Uadj0, UH, UH_ADJ, time_vec, adj_transient_steps)
+                for (tag, w) in prob.sides)
+end
+
+"`S` on the faces of one side (`w`, an SVMS `WallForce`)."
+function wall_shear_correlation(w::WallForce, order::Int, simcase::Airfoil, V_prim, Uadj0, UH, UH_ADJ, time_vec, adj_transient_steps::Int)
+    dΓ, nΓ = w.dΓ, w.n_Γ
+    Γ = get_triangulation(dΓ.quad)   # a Measure reaches its faces through its quadrature
     (; tF, dt, time_window) = time_params(simcase)
 
-    V_prim, _ = create_primal_spaces(model, simcase)
     ∂ₙᵗ(u) = tangential_normal_derivative(u, nΓ)
 
     # skip the last adj_transient_steps*dt near tF: that is the adjoint start-up transient
@@ -296,5 +299,5 @@ function store_wall_shear_correlation!(am::AirfoilModel, simcase::Airfoil, Uadj0
         b_S .+= assemble_vector(v -> ∫(S_snapshot(j) * v)dΓ, V_S)
     end
 
-    updatekey(params, :wall_shear_corr, FEFunction(V_S, M_fact \ (b_S ./ length(win))))
+    return FEFunction(V_S, M_fact \ (b_S ./ length(win)))
 end

@@ -10,7 +10,7 @@ using AirfoilTools
 using VMSAdjoint.ParametersAdj
 using VMSAdjoint.Interfaces
 using VMSAdjoint.IncompressibleSolvers
-using VMSAdjoint.IncompressibleSolvers: create_primal_spaces,create_adjoint_spaces,solve_inc_primal_steady
+using VMSAdjoint.IncompressibleSolvers: create_primal_spaces, solve_inc_primal_steady
 using NLopt
 
 using Interpolations

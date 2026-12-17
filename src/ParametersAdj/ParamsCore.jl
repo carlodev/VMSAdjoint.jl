@@ -14,17 +14,64 @@ struct AirfoilNormals
 end
 
 """
+    AdjFEProblem
+
+The finite-element setting of VA's adjoint, and of its steady verification
+primal, on one mesh; built by `AdjFEProblem(model, simcase)`.
+
+- `model`: the mesh.
+- `V`, `Q`: the adjoint test spaces, with the adjoint boundary conditions:
+  velocity Dirichlet on `airfoil`, `outlet` and `limits` (`limits`: the y
+  component only, as VA's primal), pressure Dirichlet on `inlet`. The trial
+  spaces are built per solve, because the airfoil value -dJ/d[CD, CL] changes
+  from one adjoint to the next.
+- `Ω`, `dΩ`: the volume triangulation and its measure, of quadrature degree
+  `degree = 2·order`, as SVMS.
+- `stab_coeff`: SVMS's `compute_stab_coeff(simcase, Ω, D)`, which depends on
+  the mesh only.
+- `sides`: `tag => WallForce(model, tag, order, ν)` (SVMS), whose measure `dΓ`
+  and normal `n_Γ` (from the body into the fluid) serve the force integral and
+  the gradient integrals. Only `airfoil` until the meshes carry the side tags;
+  no code assumes a number of sides.
+
+Immutable: a new design is a new mesh, hence a new object. It holds no
+solution data: the solvers return their fields, and the callers pass them on.
+Nothing in it depends on the space dimension D, which comes from the case.
+"""
+struct AdjFEProblem{Tm,TV,TQ,TΩ,TdΩ,TS,TW}
+    model::Tm
+    V::TV
+    Q::TQ
+    Ω::TΩ
+    dΩ::TdΩ
+    order::Int
+    degree::Int
+    stab_coeff::TS
+    sides::TW
+end
+
+"""
     AirfoilModel
 
-ap:: useful to plot them, and used to create the model
-model:: is a Gridap object
-params:: contains info on the nodes of the model, distinguishing from points on the top and bottom side
+- `ap`: the airfoil surface nodes of the mesh, split into top and bottom (in the mesh frame)
+- `model`: the mesh
+- `an`: the outward normals at those nodes
+- `surface`: indices of the top and bottom nodes among the airfoil boundary nodes,
+  to sample fields on them (`get_nodes_idx`)
+- `problem`: the [`AdjFEProblem`](@ref) of the mesh
+- `mesh_motion`: the mesh-motion operator of the mesh, built on first use
+  (`mesh_motion_cache!`) and shared by every perturbation of this baseline
+
+`ap`, `an` and `surface` come from a geometric split of the mesh nodes, which
+goes once the sides come from the mesh tags.
 """
-struct AirfoilModel
+struct AirfoilModel{TM,TS,TP<:AdjFEProblem}
     ap::AirfoilPoints
-    model::Gridap.Geometry.DiscreteModel
+    model::TM
     an::AirfoilNormals
-    params::Dict{Symbol,Any}
+    surface::TS
+    problem::TP
+    mesh_motion::Base.RefValue{Any}
 end
 
 """

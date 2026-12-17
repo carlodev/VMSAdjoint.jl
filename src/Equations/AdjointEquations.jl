@@ -2,8 +2,14 @@
 #STEADY ADJOINT
 ####################################################################
 
-function equations_adjoint( simcase::Airfoil,params::Dict{Symbol,Any},time_dep::Symbol)
-    equations_adjoint( simcase,params,Val(time_dep))
+"""
+    equations_adjoint(simcase, prob::AdjFEProblem, uh, time_dep::Symbol)
+
+Forms of the adjoint, linearized about the primal velocity `uh`, with the
+stabilization coefficients of `prob`. `time_dep ∈ (:steady, :unsteady)`.
+"""
+function equations_adjoint(simcase::Airfoil, prob::AdjFEProblem, uh, time_dep::Symbol)
+    equations_adjoint(simcase, prob, uh, Val(time_dep))
 end
 
 """
@@ -18,17 +24,16 @@ function adjoint_conservation(uh)
 end
 
 """
-    adjoint_steady_VMS(params::Dict{Symbol,Any})
+    equations_adjoint(simcase, prob, uh, ::Val{:steady})
 
-It provides the set of Adjoint Equations
+Steady adjoint equations.
 Symbol convention: O. Soto, & R. Lohner. (2004). On the Boundary Computation of Flow Sensitivities. https://doi.org/10.2514/6.2004-112
 """
-function equations_adjoint( simcase::Airfoil,params::Dict{Symbol,Any},::Val{:steady})
+function equations_adjoint(simcase::Airfoil, prob::AdjFEProblem, uh, ::Val{:steady})
     (; ν) = physical_params(simcase)
     D = space_dim(simcase)
-    @unpack uh,dΩ,Ω = params
+    (; dΩ, stab_coeff) = prob
 
-    stab_coeff = SegregatedVMSSolver.Equations.compute_stab_coeff(simcase, Ω, D)
     Tm = SegregatedVMSSolver.Equations.momentum_stabilization(uh, stab_coeff, simcase)
     Tc = SegregatedVMSSolver.Equations.continuity_stabilization(uh, stab_coeff, simcase)
 
@@ -54,17 +59,15 @@ end
 
 
 """
-    equations_adjoint( simcase::Airfoil,params::Dict{Symbol,Any},::Val{:unsteady})
+    equations_adjoint(simcase, prob, uh, ::Val{:unsteady})
 
-Unsteady Adjoint Equations
+Unsteady adjoint equations: the steady forms plus the (stabilized) mass term.
 """
-function equations_adjoint( simcase::Airfoil,params::Dict{Symbol,Any},::Val{:unsteady})
-    D = space_dim(simcase)
-    @unpack uh,dΩ,Ω = params
+function equations_adjoint(simcase::Airfoil, prob::AdjFEProblem, uh, ::Val{:unsteady})
+    (; dΩ, stab_coeff) = prob
 
-    res_adj_s, rhs_adj_s = equations_adjoint( simcase,params,Val(:steady))
+    res_adj_s, rhs_adj_s = equations_adjoint(simcase, prob, uh, Val(:steady))
 
-    stab_coeff = SegregatedVMSSolver.Equations.compute_stab_coeff(simcase, Ω, D)
     Tm = SegregatedVMSSolver.Equations.momentum_stabilization(uh, stab_coeff, simcase)
 
 
