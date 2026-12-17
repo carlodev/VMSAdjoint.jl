@@ -1,104 +1,102 @@
 using AirfoilTools
 using VMSAdjoint
-using Gridap, GridapGmsh
 using SegregatedVMSSolver.ParametersDef
+using Gridap: num_cells
 
 # =============================================================================
-# Adjoint shape sensitivity of a NACA0012 (AoA = 2.5 deg, Re = 1000)
-# computed on TWO mesh configurations:
-#   1. structured C-type mesh
-#   2. unstructured mesh with boundary layer
+# Adjoint shape gradient of a NACA 0012 (AoA = 2.5 deg, Re = 1000) on two
+# meshes made with AirfoilGmsh:
+#   1. structured C-mesh of quadrilaterals
+#   2. hybrid: triangles with a boundary layer inside an unstructured far field
 #
-# Element types: structured meshes may be :TRI or :QUAD (transfinite, optionally
-# recombined); unstructured meshes are :TRI only (GridapGmsh requires a single
-# 2D cell type). CST designs additionally require a structured mesh.
+# A mesh has one element type, as Gridap needs: structured meshes :quad or
+# :tri; hybrid meshes :tri, or :quad with DomainInfo(bl_mesh = :structured).
+# The options are those of AirfoilGmsh's README, "The meshes of VMSAdjoint".
+#
+#   julia +1.12.6 --startup-file=no --project=. examples/EX_Sensitivity_MeshTypes_Robustness.jl
 # =============================================================================
 
 # ---------------------------------------------------------------------------
-# Geometry & design parametrization (RBF control points on both surfaces)
+# Geometry and design: 20 + 20 RBF control points
 # ---------------------------------------------------------------------------
-fname = "n0012.csv"
-AoA   = 2.5
-ap0   = get_airfoil_coordinates(joinpath(@__DIR__, fname))
-
-
-control_px     = collect(LinRange(0.05, 0.95, 20))     # 20 + 20 = 40 control points
-control_points = ControlPoints(control_px, control_px)
-
-R      = 0.15                                           # RBF support radius
-RBFfun = RBFFunctionLocalSupport(RBF_CP4, R)
-rbfg   = RBFGeometry(control_points, RBFfun)
-rbfd   = RBFDesign(rbfg, ap0)
+# closing_tol = 0 keeps the blunt trailing edge open: the mesh has an airfoil_base
+ap0 = AirfoilPoints(read_airfoil(joinpath(@__DIR__, "n0012.csv"))...; closing_tol=0)
+control_px = collect(LinRange(0.05, 0.95, 20))
+rbfd = RBFDesign(RBFGeometry(ControlPoints(control_px, control_px),
+    RBFFunctionLocalSupport(RBF_CP4, 0.15)), ap0)
 
 # ---------------------------------------------------------------------------
-# Physical / numerical parameters (shared by all four cases)
+# The two meshes
 # ---------------------------------------------------------------------------
-sprob     = StabilizedProblem(VMS(2))
-physicalp = PhysicalParameters(Re = 1000, u_in = [1.0, 0.0])
-timep     = TimeParameters(dt = 0.05, tF = 10.0, time_window = (8.0, 10.0))
-solverp   = SolverParameters(θ = 1.0, matrix_freq_update = 4)
-exportp   = ExportParameters(vtu_interval = 1, printinitial = true, printmodel = true,
-                             name_tags = ["airfoil"], fieldexport = [["uh", "ph", "friction"]])
+AoA = 2.5
+h = 0.005   # node spacing on the airfoil of the hybrid mesh, beyond x = 0.07
+surface_nodes(x, y) = (k = findall(≥(0.07), x); round(Int, sum(hypot.(diff(x[k]), diff(y[k]))) / h) + 1)
+
+meshes = [
+    "structured_quad" => AirfoilMesh(DomainInfo(dimension=2, AoA=AoA, C=8.0, L=8.0, elements=:quad),
+        DomainMeshDivisions(inlet=DomainDivision(25, 1.0), vertical=DomainDivision(20, 1.15),
+            shear=DomainDivision(25, 1.1), airfoil_top=DomainDivision(60, 1.0),
+            airfoil_bottom=DomainDivision(35, 1.0)),
+        BoundaryLayer(H_levels=0.35, N_levels=50, G=1.15); folder="MeshFiles_structured_quad"),
+    "hybrid_tri" => AirfoilMesh(DomainInfo(dimension=2, AoA=AoA, C=3.0, L=3.0, elements=:tri, hybrid=true),
+        DomainMeshDivisions(airfoil_top=DomainDivision(surface_nodes(ap0.xu, ap0.yu), 1.0),
+            airfoil_bottom=DomainDivision(surface_nodes(ap0.xl, ap0.yl), 1.0)),
+        BoundaryLayer(H_levels=0.01, N_levels=24, G=1.12), HybridSizes(); folder="MeshFiles_hybrid_tri"),
+]
+
+# ---------------------------------------------------------------------------
+# Flow and solver parameters (shared by both meshes)
+# ---------------------------------------------------------------------------
+sprob = StabilizedProblem(VMS(2))
+physicalp = PhysicalParameters(Re=1000, u_in=[1.0, 0.0])
+timep = TimeParameters(dt=0.05, tF=19.0, time_window=(10.0, 13.0))   # see test/reference/README.md
+solverp = SolverParameters(θ=1.0, matrix_freq_update=4)
+exportp = ExportParameters(vtu_interval=0, printinitial=false, printmodel=false,
+    name_tags=["airfoil"], fieldexport=[["uh", "ph"]])
 
 # Solve mode: (primal, adjoint).
 #   (:steady,   :steady)   -> fast; exact for this attached, steady flow.
 #   (:unsteady, :unsteady) -> time-accurate gradient. The unsteady adjoint builds the
-#                             time-AVERAGED wall-shear correlation ⟨(∂v_t/∂n)(∂ψ_t/∂n)⟩,
+#                             time-averaged wall-shear correlation ⟨(∂v_t/∂n)(∂ψ_t/∂n)⟩,
 #                             keeping the primal–adjoint covariance term (Srinath &
-#                             Mittal, JCP 2010) that a product of time-averages drops.
+#                             Mittal, JCP 2010) that a product of time averages drops.
 timesol = (:steady, :steady)
 
-# Objective: minimize drag. Adjoint BC on the airfoil = -dJ/d[CD,CL].
+# Objective: drag. The adjoint boundary value on the airfoil is -dJ/d[CD, CL].
 # (Try `8*(CD)^2 + (CL - 1.0)^2` for a lift-target inverse design instead.)
 J(CDCL) = CDCL[1]
 
-thick_penalty = ThickPenalty()   # inactive by default (valid=false) -> no penalty contribution
-δ             = 1e-4             # design-parameter perturbation
-
-
-meshinfo = AirfoilMesh{Unstructured}(elements=:TRI, AoA = AoA, MS = MeshSize(BL_fl = 1e-4, BL_tt = 0.01, meshref = 1.0, H=3.0, Lback=3.0))
-tag = "tri_unstructured_BL"
+thick_penalty = ThickPenalty()   # zero on a 12 % thick airfoil
+solver = AdjSolver(δ=1e-4)
 
 # ---------------------------------------------------------------------------
-# Full adjoint-sensitivity pass for one mesh configuration
+# Gradient on each mesh: mesh, primal, adjoint, then each perturbed design
+# deforms the mesh and its displacement gives the normal velocity
 # ---------------------------------------------------------------------------
+gradients = map(meshes) do (tag, meshinfo)
+    case = Airfoil(MeshParameters((1, 1), 2, meshinfo),
+        SimulationParameters(timep, physicalp, solverp, exportp), sprob)
+    am = AirfoilModel(rbfd, case)   # meshed with AirfoilGmsh, in meshinfo.folder
 
+    primal = solve_inc_primal(am, case, "primal_$tag", timesol[1])
+    (; uh, ph) = primal
+    _, CDCL = obj_fun(am, case, uh, ph, thick_penalty, J)
 
-
-meshp        = MeshParameters((1, 1), 2, meshinfo)
-simparams    = SimulationParameters(timep, physicalp, solverp, exportp)
-airfoil_case = Airfoil(meshp, simparams, sprob)
-
-# baseline mesh + model
-model = generate_model(rbfd, 0, 0.0, meshinfo, physicalp, "MeshFiles_$tag")
-am    = AirfoilModel(model, airfoil_case)
-
-
-
-
-# primal (for :unsteady it also returns the history the unsteady adjoint needs)
-primal = solve_inc_primal(am, airfoil_case, "primal_$tag", timesol[1])
-(; uh, ph) = primal
-
-    # objective value + adjoint boundary condition
-    fval, CDCL = obj_fun(am, airfoil_case, uh, ph, thick_penalty, J)
-    adj_bc     = -dJobj_fun(J, CDCL)
-
-    # adjoint (for :unsteady it also returns the wall-shear correlation the gradient uses)
-    adjoint = solve_inc_adj(am, airfoil_case, adj_bc, "adj_$tag", timesol[2], uh, ph;
-        history = get(primal, :history, nothing))
-    uhadj, phadj = adjoint.ϕu, adjoint.ϕp
+    adjoint = solve_inc_adj(am, case, -dJobj_fun(J, CDCL), "adj_$tag", timesol[2], uh, ph;
+        history=get(primal, :history, nothing))
     wall_shear_corr = get(adjoint, :wall_shear_corr, nothing)
 
-    # sensitivity for every design parameter
-    Ndes   = length(get_DesignParameters(rbfd))
-    shiftv = vcat(CSTweights(Int(Ndes ÷ 2), δ))   # [+δ … , -δ …] -> outward on both surfaces
-    grad   = zeros(Ndes)
-    for (i, ss) in enumerate(shiftv)
-        model_tmp = generate_model(rbfd, i, ss, meshinfo, physicalp, "MeshPerturb_$tag")
-        am_tmp    = AirfoilModel(model_tmp, airfoil_case)
-        Jsens, _  = compute_sensitivity(am, am_tmp, rbfd, i, ss, airfoil_case, thick_penalty, uh, uhadj;
-                                        wall_shear_corr)
-        grad[i]   = Jsens
+    steps = perturbation_steps(rbfd, solver.δ)   # outward on both surfaces
+    grad = map(eachindex(steps)) do i
+        _, dh = perturbed_airfoil_model(rbfd, i, steps[i], am, case, solver)
+        first(compute_sensitivity(am, rbfd, i, steps[i], case, thick_penalty, uh, adjoint.ϕu;
+            mesh_velocity=dh, wall_shear_corr))
     end
+    @info "$tag: CD = $(CDCL[1]), CL = $(CDCL[2]), $(num_cells(am.problem.model)) cells"
+    tag => grad
+end
 
+# The two meshes agree to the discretization error: the largest difference,
+# relative to the largest component of the gradient
+g1, g2 = last.(gradients)
+@info "largest difference between the meshes: $(maximum(abs, g1 - g2) / maximum(abs, g1))"

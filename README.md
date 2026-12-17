@@ -17,7 +17,6 @@ Start loading the packages
 ```julia
 using AirfoilTools
 using VMSAdjoint
-using Gridap, GridapGmsh
 using SegregatedVMSSolver.ParametersDef
 ```
 
@@ -33,7 +32,7 @@ order = 2 #order of the elements
 Define the parametrization of the airfoil. In this case we are using control points on the top and bottom surface of the airfoil. We define the x-coordinates of them, the y-coordinates are computed when we create the Design.
 
 ```julia
-# closing_tol = 0 keeps the blunt trailing edge of the file open, as the mesh recipes expect
+# closing_tol = 0 keeps the blunt trailing edge of the file open: the mesh has an airfoil_base
 ap0 = AirfoilPoints(read_airfoil(fname)...; closing_tol=0)
 
 #40 control points in total, 20 on the suction side, 20 on the pressure side
@@ -56,9 +55,16 @@ physicalp = PhysicalParameters(Re=Re, u_in=uin)
 timep = TimeParameters(dt=0.05, tF=1.0, time_window=(0.8, 1.0)) #the time-window define the time-span for time-averaging
 
 
-# unstructured triangles with a boundary layer; increasing meshref increases the resolution in the domain
-meshinfo = AirfoilMesh{Unstructured}(elements=:TRI, AoA=AoA,
-    MS=MeshSize(BL_fl=1e-4, BL_tt=0.01, meshref=1.0, H=3.0, Lback=3.0))
+# The mesh, made with AirfoilGmsh: triangles with a boundary layer inside an
+# unstructured far field (hybrid = true), 3 chords around the airfoil. A
+# structured C-mesh is hybrid = false; elements = :quad or :tri (one element type
+# per mesh, as Gridap needs). AirfoilGmsh's README, "The meshes of VMSAdjoint",
+# gives the options of both. The upper and lower sides come from the mesh groups
+# airfoil_top and airfoil_bottom.
+meshinfo = AirfoilMesh(DomainInfo(dimension=2, AoA=AoA, C=3.0, L=3.0, elements=:tri, hybrid=true),
+    DomainMeshDivisions(airfoil_top=DomainDivision(188, 1.0), airfoil_bottom=DomainDivision(188, 1.0)),   # spacing 0.005 beyond x = 0.07
+    BoundaryLayer(H_levels=0.01, N_levels=24, G=1.12),   # first cell 1e-4 thick
+    HybridSizes(farfield=0.5, wake=0.03))
 meshp = MeshParameters((1,1), 2, meshinfo)
 exportp = ExportParameters(vtu_interval=1, printinitial=true,printmodel=true,name_tags=["airfoil"], fieldexport=[["uh","ph","friction"]])
 
@@ -89,7 +95,21 @@ Then, we solve the problem. `(:unsteady, :steady)` means that the primal flow is
 
 ```julia
 adjoint_airfoil_problem = AdjointProblem( rbfd,airfoil_case,adj_solver, (:unsteady, :steady), J )
+solve_adjoint_optimization(adjoint_airfoil_problem)
+```
 
+The design is meshed once, as `MeshFiles/baseline_2D_hybrid.msh`. Every
+perturbed design, and every design of the optimization, deforms that mesh
+instead of being remeshed: Gmsh's unstructured meshes are not deterministic,
+and two meshings of one airfoil differ more than a gradient step does. A design
+that the mesh cannot follow is remeshed.
+
+To start from a mesh of your own, give it to `AirfoilModel`: a `.geo` written
+by AirfoilGmsh, a `.msh` of the airfoil at the case's angle of attack, or a
+Gridap model.
+```julia
+am = AirfoilModel(rbfd, airfoil_case)                    # meshed with AirfoilGmsh
+am = AirfoilModel(rbfd, "MeshFiles/my_mesh.msh", airfoil_case)
 ```
 
 
