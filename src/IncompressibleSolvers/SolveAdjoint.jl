@@ -9,7 +9,7 @@
 Solve the adjoint problem, `timed ∈ (:steady, :unsteady)`, with airfoil
 Dirichlet value `d_bc = -dJ/d[CD,CL]` and primal solution `(uh, ph)`.
 When `filename` is omitted it defaults to `"inc-adj-<timed>"`.
-`linear_backend ∈ (:cpu, :gpu)` selects the linear solver (see [`linear_solver`](@ref)).
+`linear_backend ∈ (:cpu, :petsc, :block)` selects the linear solver (see [`linear_solver`](@ref)).
 Returns the adjoint fields `(ϕu, ϕp)`; for `:unsteady` these are time-averaged,
 and the time-averaged wall-shear correlation is stored in `am.params[:wall_shear_corr]`.
 

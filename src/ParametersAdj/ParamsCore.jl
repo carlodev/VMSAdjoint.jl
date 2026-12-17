@@ -122,7 +122,6 @@ Options of the adjoint optimization loop.
 `linear_backend` selects how the linear systems of the primal/adjoint solvers
 are solved:
 - `:cpu`   UMFPACK LU (default)
-- `:gpu`   NVIDIA cuDSS LU; requires `using CUDA, CUDSS` before solving
 - `:petsc` PETSc KSP driven by `SolverParameters.petsc_options`; the whole run
            must be wrapped in `with_petsc(simcase) do ... end`
 - `:block` GridapSolvers FGMRES with a block velocity/pressure preconditioner
@@ -154,7 +153,7 @@ averaging window, before trusting an unsteady gradient.
     mesh_motion::Bool = true
     mesh_stiffening::Float64 = 1.0
     adj_transient_steps::Int = 10
-    @assert linear_backend in (:cpu, :gpu, :petsc, :block) "linear_backend must be one of (:cpu, :gpu, :petsc, :block)"
+    @assert linear_backend in (:cpu, :petsc, :block) "linear_backend must be one of (:cpu, :petsc, :block)"
     @assert mesh_stiffening >= 0.0 "mesh_stiffening (χ) must be non-negative"
     @assert adj_transient_steps >= 0 "adj_transient_steps must be non-negative"
 end

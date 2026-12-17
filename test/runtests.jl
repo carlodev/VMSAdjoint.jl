@@ -2,13 +2,12 @@ using VMSAdjoint
 using AirfoilTools
 using Gridap
 using Gridap.Algebra
-using SparseArrays
 using Test
 
 using GridapSolvers
 using VMSAdjoint.IncompressibleSolvers: ConstantInTime, time_average_fields,
     full_mask, wall_normal_mask, boundary_vector, set_free_values!,
-    linear_solver, GPULUSolver, SolverContext, schur_biform
+    linear_solver, SolverContext, schur_biform
 using VMSAdjoint.IteratorTools: bounds_w
 
 @testset "VMSAdjoint.jl" begin
@@ -43,12 +42,7 @@ using VMSAdjoint.IteratorTools: bounds_w
 
     @testset "linear solver backends" begin
         @test linear_solver(:cpu) isa LUSolver
-        @test linear_solver(:gpu) isa GPULUSolver
-        @test_throws ArgumentError linear_solver(:tpu)
-        # without CUDA/CUDSS loaded the GPU backend must fail loudly, not silently
-        A = sparse([1.0 0.0; 0.0 1.0])
-        @test_throws ErrorException Gridap.Algebra.symbolic_setup(GPULUSolver(), A)
-        @test AdjSolver(linear_backend=:gpu).linear_backend === :gpu
+        @test_throws ArgumentError linear_solver(:gpu)   # the cuDSS backend was removed
         @test AdjSolver(linear_backend=:petsc).linear_backend === :petsc
         @test AdjSolver(linear_backend=:block).linear_backend === :block
         @test_throws Exception AdjSolver(linear_backend=:apu)

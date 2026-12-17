@@ -24,8 +24,6 @@ using LinearAlgebra: norm, lu
 
 using JLD2
 
-
-export GPULUSolver
 export SolverContext
 export linear_solver
 export with_petsc
@@ -40,9 +38,5 @@ include("SolvePrimal.jl")
 
 export solve_inc_adj
 include("SolveAdjoint.jl")
-
-# export solve_inc_direct_differentiation_u
-# export solve_inc_direct_differentiation_s
-# include("SolveDirectDifferentiation.jl")
 
 end

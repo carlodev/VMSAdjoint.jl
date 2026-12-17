@@ -96,7 +96,7 @@ end
 
 Solve the primal incompressible flow problem, `timed ∈ (:steady, :unsteady)`.
 When `filename` is omitted it defaults to `"inc-primal-<timed>"`.
-`linear_backend ∈ (:cpu, :gpu)` selects the linear solver (see [`linear_solver`](@ref)).
+`linear_backend ∈ (:cpu, :petsc, :block)` selects the linear solver (see [`linear_solver`](@ref)).
 Returns `(uh, ph)`; for `:unsteady` these are the time-averaged fields over
 `time_window`, and the full history is stored in `am.params[:UH]/[:PH]`.
 

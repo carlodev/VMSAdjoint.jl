@@ -6,8 +6,9 @@
 #
 #   julia +1.12.6 --startup-file=no --project=. test/reference/figure_case.jl [steady] [unsteady]
 #
-# Writes figure_<mode>.csv next to this file, then figure.png from the CSVs that
-# exist, so each mode can be rerun alone. Not part of Pkg.test().
+# Writes figure_<mode>.csv next to this file, then draws figure.png from the CSVs
+# that exist, so each mode can be rerun alone. The drawing is plot_figure.jl, run
+# in the default environment: VMSAdjoint's has no Plots. Not part of Pkg.test().
 #
 # Gmsh's unstructured meshes differ slightly from one generation to the next
 # (INTEGRATION.md, phase 0 notes), so the mesh is generated once, kept as
@@ -16,7 +17,6 @@
 using VMSAdjoint
 using AirfoilTools
 using GridapGmsh: GmshDiscreteModel
-using Plots
 using Printf
 using SegregatedVMSSolver.ParametersDef
 
@@ -100,24 +100,12 @@ function write_figure_csv(mode, res, control_px)
     end
 end
 
-"`(dCD, dCL)` from figure_<mode>.csv."
-function read_figure_csv(mode)
-    rows = split.(readlines(figure_csv(mode))[3:end], ",")
-    return parse.(Float64, getindex.(rows, 4)), parse.(Float64, getindex.(rows, 5))
-end
-
+"Draw figure.png with plot_figure.jl, in a separate process on the default environment (it has Plots)."
 function plot_figure()
-    xlabel = "design parameter (1-20 upper, 21-40 lower)"
-    pL = plot(; xlabel, ylabel="CL gradient")
-    pD = plot(; xlabel, ylabel="CD gradient")
-    for m in (:steady, :unsteady)
-        isfile(figure_csv(m)) || continue
-        dCD, dCL = read_figure_csv(m)
-        plot!(pL, dCL; lw=3, marker=:circle, ms=3, label="$m")
-        plot!(pD, dCD; lw=3, marker=:circle, ms=3, label="$m")
-    end
-    savefig(plot(pL, pD; layout=(1, 2), size=(1200, 450), left_margin=16Plots.mm,
-        bottom_margin=6Plots.mm), joinpath(FIGURE_DIR, "figure.png"))
+    script = joinpath(FIGURE_DIR, "plot_figure.jl")
+    # julia_cmd() carries no --project: the child process uses the default environment
+    success(run(ignorestatus(`$(Base.julia_cmd()) --startup-file=no $script`))) ||
+        @warn "figure.png not drawn; the CSVs are written. Draw it with: julia --startup-file=no $script"
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__

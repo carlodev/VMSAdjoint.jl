@@ -6,7 +6,6 @@ authors = ["carlo"]
 
 [deps]
 AirfoilTools = "ff2b20dc-dff8-4614-a827-c2b59f7d9fcf"
-FillArrays = "1a297f60-69ca-5386-bcde-b61e274b549b"
 ForwardDiff = "f6369f11-7733-5829-9624-2563aa707210"
 Gmsh = "705231aa-382f-11e9-3f0c-b7cb4346fdeb"
 Gridap = "56d4f2e9-7ea1-5844-9cf6-b9c51ca7ce8e"
@@ -15,38 +14,18 @@ GridapPETSc = "bcdc36c2-0c3e-11ea-095a-c9dadae499f1"
 GridapSolvers = "6d3209ee-5e3c-4db7-a716-942eb12ed534"
 Interpolations = "a98d9a8b-a2ab-59e6-89dd-64a1c18fca59"
 JLD2 = "033835bb-8acc-5ee8-8aae-3f567f8a3819"
-KissSmoothing = "23b0397c-cd08-4270-956a-157331f0528f"
-LineSearches = "d3d80556-e9d4-5f37-9878-2ab0fcc64255"
 LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
-Measures = "442fdcdd-2543-5da2-b0f3-8c86c306513e"
 NLopt = "76087f3c-5699-56af-9a33-bf431cd00edd"
-Optim = "429524aa-4258-5aef-a3af-852621145aeb"
-Optimization = "7f7a1694-90dd-40f0-9382-eb1efda571ba"
-OptimizationBBO = "3e6eede4-6085-4f62-9a71-46d9bc1eb92b"
 Parameters = "d96e819e-fc66-5662-9728-84c9c7592b0a"
-Plots = "91a5bcdd-55d7-5caf-9e0b-520d859cae80"
-Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
-Revise = "295af30f-e4ad-537b-8983-00126c2a3abe"
 SegregatedVMSSolver = "90220dfc-fac3-4908-b895-51c1a1f4cb85"
 Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
-Trapz = "592b5752-818d-11e9-1e9a-2b8ca4a44cd1"
 gmsh_jll = "630162c2-fc9b-58b3-9910-8442a8a132e6"
-
-[weakdeps]
-CUDA = "052768ef-5323-5732-b1bb-66c8b64840ba"
-CUDSS = "45b445bb-4962-46a0-9369-b4df9d0f772e"
 
 [sources]
 AirfoilTools = {path = "../AirfoilTools"}
 SegregatedVMSSolver = {path = "../SegregatedVMSSolver.jl"}
 
-[extensions]
-VMSAdjointCUDSSExt = ["CUDA", "CUDSS"]
-
 [compat]
-CUDA = "5"
-CUDSS = "0.4, 0.5, 0.6, 0.7, 0.8"
-FillArrays = "1.13.0"
 ForwardDiff = "^0.10.38"
 Gmsh = "0.3.1"
 Gridap = "0.18.12"
@@ -55,27 +34,16 @@ GridapPETSc = "0.5.3"
 GridapSolvers = "0.4"
 Interpolations = "^0.15.1"
 JLD2 = "^0.5.13"
-KissSmoothing = "1.0.8"
-LineSearches = "^7.3.0"
 LinearAlgebra = "^1.11.0"
-Measures = "0.3.3"
 NLopt = "^1.1.4"
-Optim = "^1.12.0"
-Optimization = "^4.3.0"
-OptimizationBBO = "^0.4.1"
 Parameters = "^0.12.3"
-Plots = "1.40.14"
-Printf = "1.11.0"
-Revise = "^3.8.0"
 SegregatedVMSSolver = "^3.0.1"
 Statistics = "^1.11.1"
-Trapz = "^2.0.3"
 gmsh_jll = "~4.15"
 julia = "1.12"
 
 [extras]
-SparseArrays = "2f01184e-e22b-5df5-ae63-d93ebab69eaf"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [targets]
-test = ["Test", "SparseArrays"]
+test = ["Test"]

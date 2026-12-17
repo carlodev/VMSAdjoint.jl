@@ -2,10 +2,9 @@
 # Linear-solver backend selection
 #############################################################################
 #
-# Four backends, selected by `AdjSolver(linear_backend = ...)`:
+# Three backends, selected by `AdjSolver(linear_backend = ...)`:
 #
 #   :cpu    UMFPACK LU (Gridap `LUSolver`). Direct, serial, robust. Default.
-#   :gpu    cuDSS LU on an NVIDIA GPU (package extension, needs `using CUDA, CUDSS`).
 #   :petsc  PETSc KSP driven by `SolverParameters.petsc_options`. Requires the
 #           whole solve to run inside `with_petsc(...)`.
 #   :block  GridapSolvers FGMRES preconditioned by a block-triangular
@@ -49,34 +48,6 @@ directly), Gridap's default interleaved layout otherwise.
 """
 multifield_style(backend::Symbol) =
     needs_block_assembly(backend) ? BlockMultiFieldStyle() : ConsecutiveMultiFieldStyle()
-
-#############################################################################
-# GPU (cuDSS)
-#############################################################################
-
-"""
-    GPULUSolver()
-
-Gridap `LinearSolver` that factorizes the system on an NVIDIA GPU with the
-cuDSS sparse direct solver (LU for general matrices). The assembled CPU matrix
-is copied to the device at each (re)factorization; the sparsity analysis is
-reused across refactorizations, so transient solves only pay the numerical
-refactorization.
-
-The implementation lives in the `VMSAdjointCUDSSExt` package extension:
-it activates when `CUDA` and `CUDSS` are loaded, i.e.
-
-    using CUDA, CUDSS
-    using VMSAdjoint
-
-Without them, any attempt to solve with this backend raises an informative error.
-"""
-struct GPULUSolver <: Gridap.Algebra.LinearSolver end
-
-function Gridap.Algebra.symbolic_setup(::GPULUSolver, ::AbstractMatrix)
-    error("GPULUSolver requires the CUDSS extension: run `using CUDA, CUDSS` " *
-          "(with a CUDA-capable GPU) before solving with linear_backend = :gpu.")
-end
 
 #############################################################################
 # PETSc
@@ -175,14 +146,13 @@ end
 # Dispatch
 #############################################################################
 
-const LINEAR_BACKENDS = (:cpu, :gpu, :petsc, :block)
+const LINEAR_BACKENDS = (:cpu, :petsc, :block)
 
 """
     linear_solver(backend::Symbol, [ctx::SolverContext])
 
 Build the Gridap `LinearSolver` of the requested backend:
 - `:cpu`   -> `LUSolver()` (UMFPACK, default)
-- `:gpu`   -> [`GPULUSolver`](@ref) (NVIDIA cuDSS; requires `using CUDA, CUDSS`)
 - `:petsc` -> `PETScLinearSolver()` (requires an enclosing [`with_petsc`](@ref))
 - `:block` -> [`block_schur_solver`](@ref) (needs a populated `ctx`)
 """
@@ -190,7 +160,6 @@ linear_solver(backend::Symbol) = linear_solver(backend, SolverContext())
 
 function linear_solver(backend::Symbol, ctx::SolverContext)
     backend === :cpu && return LUSolver()
-    backend === :gpu && return GPULUSolver()
     backend === :petsc && return GridapPETSc.PETScLinearSolver()
     backend === :block && return block_schur_solver(ctx)
     throw(ArgumentError("linear_backend must be one of $LINEAR_BACKENDS, got :$backend"))
