@@ -9,31 +9,9 @@ using Gridap.Geometry
 using Gridap.FESpaces
 using AirfoilTools
 using Gridap.Geometry: get_node_coordinates, num_nodes, get_cell_node_ids, get_grid
-using VMSAdjoint.Interfaces: airfoil_surface_displacement, mesh_motion_cache,
+using VMSAdjoint.Interfaces: MeshQualityError, airfoil_surface_displacement, mesh_motion_cache,
     solve_mesh_displacement, deform_model, cell_signed_areas,
-    node_ordered_dofs_check, stiffening_field, chordwise_interpolant
-
-@testset "chordwise_interpolant" begin
-    x = collect(LinRange(0.0, 1.0, 5))
-    y = 2 .* x
-
-    # airfoil coordinate files commonly run trailing-edge -> leading-edge, i.e.
-    # one surface arrives with decreasing x
-    f_rev = chordwise_interpolant(reverse(x), reverse(y))
-    @test f_rev(0.25) ≈ 0.5
-    @test f_rev(0.6) ≈ 1.2
-
-    # a repeated station (blunt/shared leading or trailing edge) must not throw
-    f_dup = chordwise_interpolant(vcat(x, 1.0), vcat(y, 2.0))
-    @test f_dup(0.5) ≈ 1.0
-
-    # flat extrapolation outside the sampled chord
-    @test f_rev(-0.3) ≈ 0.0
-    @test f_rev(1.7) ≈ 2.0
-
-    @test_throws ArgumentError chordwise_interpolant([0.0, 1.0], [0.0])
-    @test_throws ArgumentError chordwise_interpolant([0.5, 0.5], [1.0, 2.0])
-end
+    node_ordered_dofs_check, stiffening_field
 
 "Square model with the airfoil-case boundary tags mapped onto its four edges."
 function tagged_square(n::Int=6)
@@ -72,9 +50,10 @@ end
     @test fc(VectorValue(0.5, 0.15))[2] ≈ -0.05   # on the lower surface, y > 0
     @test fc(VectorValue(0.5, 0.35))[2] ≈ 0.0     # on the upper surface
 
-    # the pure-y design perturbation is rotated into the mesh frame
+    # the pure-y design perturbation is rotated into the mesh frame: the mesh
+    # holds the airfoil rotated nose up (clockwise) by the angle of attack
     frot = airfoil_surface_displacement(ap0, ap1, 90.0)
-    d = frot(rotate_points([0.5, 0.05], 90.0) |> v -> VectorValue(v[1], v[2]))
+    d = frot(VectorValue(rotate((0.5, 0.05), -π / 2)))
     @test d[1] ≈ 0.02 atol = 1e-12
     @test d[2] ≈ 0.0 atol = 1e-12
 
@@ -174,7 +153,7 @@ end
         free[2*(n-1)+1] = -coords0[n][1]
         free[2*(n-1)+2] = -coords0[n][2]
     end
-    @test_throws ErrorException deform_model(model, FEFunction(VV1, free), 2)
+    @test_throws MeshQualityError deform_model(model, FEFunction(VV1, free), 2)
 
     # mirror the mesh through x -> -x: every cell inverts, tangling detection
     # must catch it even though the areas keep their magnitude
@@ -182,5 +161,5 @@ end
     for n in eachindex(coords0)
         free_flip[2*(n-1)+1] = -2 * coords0[n][1]
     end
-    @test_throws ErrorException deform_model(model, FEFunction(VV1, free_flip), 2)
+    @test_throws MeshQualityError deform_model(model, FEFunction(VV1, free_flip), 2)
 end

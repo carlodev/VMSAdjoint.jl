@@ -1,44 +1,55 @@
 
 """
-    compute_sensitivity(am0, am1, adesign, IIDX, δ, simcase, thick_penalty, uh, uhadj;
+    compute_sensitivity(am0, adesign, IIDX, δ, simcase, thick_penalty, uh, uhadj;
                         mesh_velocity=nothing, wall_shear_corr=nothing)
 
-From the primal solution `uh` and the adjoint solution `uhadj`, compute the shape
-sensitivity of the (total-force) objective with respect to design parameter `IIDX`.
-Returns `(dJ, dpenalty)`.
+From the primal solution `uh` and the adjoint solution `uhadj` on the mesh of
+`am0`, the shape sensitivity of the (total-force) objective with respect to
+design parameter `IIDX` of `adesign`, and the derivative of the thickness
+penalty. Returns `(dJ, dpenalty)`.
 
-am0 :: AirfoilModel of the un-perturbed geometry
-am1 :: AirfoilModel of the perturbed geometry
-δ   :: signed perturbation of the design parameter
+The normal velocity of the surface is either
+- `mesh_velocity`, the displacement `dh` that `deform_airfoil_mesh` applied for
+  the perturbation `δ` of parameter `IIDX`: `δβ = dh·n/δ`, exact and the same for
+  every design; or
+- without it, for an RBF design only, the vertical displacement of a single RBF
+  bump, the definition of the owner's reference figure (`test/reference/`).
 
 `wall_shear_corr` is the time-averaged wall-shear correlation per side that the
 unsteady adjoint returns (`solve_inc_adj(:unsteady)`); without it the steady
 product of `uh` and `uhadj` is used (see [`compute_gradient`](@ref)).
 
-The two supported parametrizations (RBF and CST) differ *only* in how the normal
-mesh-deformation field is built; that part is dispatched through
-`deformation_normal_field`, while the actual gradient kernel lives in
-`compute_gradient`.
+The penalty derivative is a finite difference of `thickness_penalty` between the
+design and the design with parameter `IIDX` moved by `δ`, on the design's points.
 """
-function compute_sensitivity(am0::AirfoilModel, am1::AirfoilModel, adesign::AirfoilDesign, IIDX::Int64, δ::Float64, simcase::Airfoil, thick_penalty::ThickPenalty, uh, uhadj; mesh_velocity=nothing, wall_shear_corr=nothing)
+function compute_sensitivity(am0::AirfoilModel, adesign::AirfoilDesign, IIDX::Integer, δ::Real, simcase::Airfoil, thick_penalty::ThickPenalty, uh, uhadj; mesh_velocity=nothing, wall_shear_corr=nothing)
     (; ν) = physical_params(simcase)
 
     physicalp = simcase.simulationp.physicalp
     C∞ = 0.5 * physicalp.c * physicalp.u_in_mag^2  # force-coefficient reference; must match ObjectiveFunctions.q
 
-    # `mesh_velocity` is the volume displacement field produced by the
-    # mesh-deformation path; when present it IS the mesh velocity (up to the
-    # 1/δ scaling) and needs no parametrization-specific reconstruction.
     normal_velocity(nΓ) = isnothing(mesh_velocity) ?
-                          deformation_normal_field(adesign, IIDX, am0, am1, δ, simcase, nΓ) :
+                          deformation_normal_field(adesign, IIDX, am0, simcase, nΓ) :
                           deformation_normal_field(mesh_velocity, nΓ, δ)
 
     J_sens = compute_gradient(am0.problem.sides, uh, uhadj, ν, normal_velocity, wall_shear_corr, C∞)
-
-    # thickness-constraint penalty gradient (finite difference between the two designs)
-    Jp = compute_∇penalty(am0, am1, δ, thick_penalty)
+    Jp = penalty_derivative(thick_penalty, adesign, IIDX, δ)
 
     return J_sens, Jp
+end
+
+"""
+    penalty_derivative(thick_penalty, adesign, i, δ)
+
+The derivative of the thickness penalty with respect to design parameter `i`: a
+finite difference with step `δ` on the points of the design (no mesh, so the
+same at every angle of attack).
+"""
+function penalty_derivative(thick_penalty::ThickPenalty, adesign::AirfoilDesign, i::Integer, δ::Real)
+    thick_penalty.active || return 0.0
+    p0 = thickness_penalty(airfoil_points(adesign), thick_penalty)
+    p1 = thickness_penalty(airfoil_points(perturbed_design(adesign, i, δ)), thick_penalty)
+    return (p1 - p0) / δ
 end
 
 """
@@ -46,52 +57,36 @@ end
 
 Normal mesh-deformation velocity `δβ = (∂x/∂β)·n` straight from the
 mesh-motion displacement field `dh` produced by
-[`Interfaces.deform_airfoil_mesh`](@ref) for a perturbation of size `δ`.
-
-This is the same quantity the two remeshing-based methods below reconstruct,
-but exact rather than inferred: `dh` is the actual displacement applied to the
-mesh, so no assumption about matching mesh topology (CST) or about the shape of
-the surface perturbation (RBF) is needed, and it is parametrization-independent.
+[`Interfaces.deform_airfoil_mesh`](@ref) for a perturbation of size `δ`: `dh`
+is the actual displacement applied to the mesh, so it is exact and the same for
+every parametrization.
 """
-deformation_normal_field(dh, nΓ, δ::Float64) = (dh ⋅ nΓ) / δ
+deformation_normal_field(dh, nΓ, δ::Real) = (dh ⋅ nΓ) / δ
 
 
-"Vector Lagrangian space of the solution order on the mesh of `am`, and its reference FE."
-function vector_space(am::AirfoilModel, simcase::Airfoil)
-    reffe = ReferenceFE(lagrangian, VectorValue{space_dim(simcase),Float64}, am.problem.order)
-    return FESpace(am.model, reffe; conformity=:H1), reffe
-end
+"Vector Lagrangian space of the solution order on the mesh of `am`."
+vector_space(am::AirfoilModel, simcase::Airfoil) =
+    FESpace(am.problem.model, ReferenceFE(lagrangian, VectorValue{space_dim(simcase),Float64}, am.problem.order); conformity=:H1)
 
 """
-    deformation_normal_field(adesign, IIDX, am0, am1, δ, simcase, nΓ)
+    deformation_normal_field(rbfd::RBFDesign, IIDX, am0, simcase, nΓ)
 
-Normal component (δβ) on a side of the airfoil, of outward normal `nΓ`, of the
-mesh-deformation velocity induced by perturbing design parameter `IIDX`. One
-method per parametrization.
+The normal velocity of parameter `IIDX` of an RBF design as the owner's
+reference figure defines it: the vertical displacement of a single RBF bump
+centred on control point `IIDX`, upward on the upper side, downward on the
+lower side. AirfoilTools' `RBFDesign` moves the surface by the cardinal function
+instead, so this differs where the supports overlap (`test/reference/README.md`).
+Phase 3 replaces it with AirfoilTools' `surface_velocity`.
 """
-function deformation_normal_field(::AirfoilCSTDesign, IIDX::Int64, am0::AirfoilModel, am1::AirfoilModel, δ::Float64, simcase::Airfoil, nΓ)
-    VV0, reffe = vector_space(am0, simcase)
+function deformation_normal_field(rbfd::RBFDesign, IIDX::Integer, am0::AirfoilModel, simcase::Airfoil, nΓ)
+    α = deg2rad(angle_of_attack(simcase))
+    VV0 = vector_space(am0, simcase)
 
-    fx(x) = x
-    m0 = get_free_dof_values(interpolate_everywhere(fx, VV0))          # node positions, un-perturbed mesh
-    VV1 = FESpace(am1.model, reffe; conformity=:H1)
-    m1 = get_free_dof_values(interpolate_everywhere(fx, VV1))          # node positions, perturbed mesh
-    vi = (m1 - m0) ./ δ                                                # mesh velocity ≈ ∂x/∂β
-
-    v_field = FEFunction(VV0, vi)
-    return v_field ⋅ nΓ
-end
-
-
-function deformation_normal_field(rbfd::RBFDesign, IIDX::Int64, am0::AirfoilModel, am1::AirfoilModel, δ::Float64, simcase::Airfoil, nΓ)
-    (; AoA) = mesh_params(simcase).meshinfo
-    VV0, _ = vector_space(am0, simcase)
-
-    # RBF control points live on the 2D airfoil section (see the 2D guard in AirfoilModel)
+    # RBF control points live on the 2D airfoil section
     top_cp(n::VectorValue{2,Float64})    = n[2] > 0 ? VectorValue(0.0,  1.0) : VectorValue(0.0, 0.0)
     bottom_cp(n::VectorValue{2,Float64}) = n[2] < 0 ? VectorValue(0.0, -1.0) : VectorValue(0.0, 0.0)
 
-    Ndes = length(get_DesignParameters(rbfd))
+    Ndes = length(design_parameters(rbfd))
     Nhalf = Int(Ndes ÷ 2)
 
     # Control point lives in the airfoil-fixed design frame (read straight off
@@ -103,7 +98,7 @@ function deformation_normal_field(rbfd::RBFDesign, IIDX::Int64, am0::AirfoilMode
     RB = rbfd.rbfg.RBFfun
 
     function fx_rbf(x)
-        x1, y1 = rotate_points([x...], -AoA)
+        x1, y1 = rotate((x[1], x[2]), α)
         dist = norm([x1, y1] - [xr, yr])
         rb = AirfoilTools.AirfoilRBF.fRBF(dist, RB.support_radius, RB.fun)
         return VectorValue(0.0, float(rb))
@@ -114,6 +109,10 @@ function deformation_normal_field(rbfd::RBFDesign, IIDX::Int64, am0::AirfoilMode
     v_field = interpolate_everywhere(fx_rbf, VV0)
     return v_field ⋅ vv_corr
 end
+
+deformation_normal_field(d::AirfoilDesign, IIDX::Integer, am0::AirfoilModel, simcase::Airfoil, nΓ) =
+    throw(ArgumentError("without a mesh velocity, only RBF designs have a normal velocity (the reference " *
+                        "figure's); pass mesh_velocity = dh from deform_airfoil_mesh, for $(nameof(typeof(d)))"))
 
 
 """
@@ -150,19 +149,4 @@ function compute_gradient(sides, uh, uhadj, ν, normal_velocity, wall_shear_corr
         J += sum(∫(ν * wall_shear * normal_velocity(w.n_Γ))w.dΓ)
     end
     return (1 / C∞) * J
-end
-
-
-function compute_∇penalty(am0::AirfoilModel, am1::AirfoilModel, δ::Float64, thick_penalty::ThickPenalty)
-    @unpack thickness_penalty, valid = thick_penalty
-
-    interpolated_points0 = interpolate_points_x(am0)
-    interpolated_points1 = interpolate_points_x(am1)
-
-    penalty0 = valid ? thickness_penalty(interpolated_points0) : 0.0
-    penalty1 = valid ? thickness_penalty(interpolated_points1) : 0.0
-
-    ∇penalty = (penalty1 - penalty0) / δ
-
-    return ∇penalty
 end

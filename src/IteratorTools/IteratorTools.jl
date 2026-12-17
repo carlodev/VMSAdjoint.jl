@@ -2,7 +2,6 @@ module IteratorTools
 
 using Parameters
 using Gridap
-using GridapGmsh
 using Gridap.FESpaces
 using Gridap.CellData:OperationCellField, GenericMeasure
 using SegregatedVMSSolver.ParametersDef
@@ -13,7 +12,6 @@ using VMSAdjoint.IncompressibleSolvers
 using VMSAdjoint.IncompressibleSolvers: create_primal_spaces, solve_inc_primal_steady
 using NLopt
 
-using Interpolations
 using ForwardDiff
 
 export compute_airfoil_coefficients
@@ -23,9 +21,14 @@ export thickness_penalty
 include("ObjectiveFunctions.jl")
 
 export regularize_airfoil
-export generate_model
-export perturbed_airfoil_model
 include("RegularizationTools.jl")
+
+export design_bounds
+export perturbed_design
+export perturbation_steps
+export perturbed_airfoil_model
+export design_model
+include("DesignModels.jl")
 
 export compute_sensitivity
 include("Sensitivity.jl")

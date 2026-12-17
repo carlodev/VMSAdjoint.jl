@@ -1,22 +1,25 @@
 """
     Interfaces
 
-Interfaces with the external packages: Gmsh (mesh generation), Gridap
-(boundary/field extraction) and SegregatedVMSSolver (VMS stabilization).
+Interfaces with the external packages: AirfoilGmsh (meshes), AirfoilTools
+(airfoil points), Gridap (models, mesh motion) and SegregatedVMSSolver (VMS
+stabilization, wall forces).
 """
 module Interfaces
 
 using AirfoilTools
-using Gmsh
+import AirfoilGmsh
+using AirfoilGmsh: create_geofile
 using Parameters
 using LinearAlgebra
-using Interpolations
 using Gridap
 using Gridap.Algebra
 using Gridap.FESpaces
 using Gridap.Geometry
 using Gridap.CellData: get_cell_measure
+using GridapGmsh: GmshDiscreteModel
 using VMSAdjoint.ParametersAdj
+import VMSAdjoint.ParametersAdj: AirfoilModel
 using SegregatedVMSSolver.ParametersDef
 using SegregatedVMSSolver.Equations
 import SegregatedVMSSolver
@@ -24,13 +27,13 @@ using SegregatedVMSSolver: WallForce
 
 include("AdjFEProblem.jl")
 
-export create_msh
-export rotate_points
-include("GmshInterfaceUnified.jl")
+export side_tags
+export airfoil_mesh
+export mesh_airfoil
+export read_mesh
+include("Meshes.jl")
 
-export get_aerodynamic_features
-include("GridapInterface.jl")
-
+export MeshQualityError
 export deform_airfoil_mesh
 export deform_model
 export mesh_motion_cache

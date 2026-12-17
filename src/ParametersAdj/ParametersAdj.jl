@@ -9,16 +9,13 @@ using Parameters
 using Gridap
 using SegregatedVMSSolver.ParametersDef
 using AirfoilTools
+import AirfoilGmsh
+using AirfoilGmsh: DomainMeshDivisions, DomainInfo, BoundaryLayer, HybridSizes
 
-export thickness_penalty_default
-
-export AirfoilNormals
-export AirfoilScalar
+export AirfoilMesh
+export angle_of_attack
 export AirfoilModel
 export AdjFEProblem
-export MeshSize
-export AirfoilMesh
-export DesignBounds
 export ThickPenalty
 export Regularization
 export AdjSolver
@@ -26,10 +23,6 @@ export AdjointSolverParameters
 export PicardParameters
 export AdjointProblem
 export AdjSolution
-export MeshStructure
-
-export Structured
-export Unstructured
 
 include("ParamsCore.jl")
 

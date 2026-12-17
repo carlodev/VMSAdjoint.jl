@@ -1,11 +1,15 @@
 """
-    finite_difference_analysis(adjoint_airfoil_problem::AdjointProblem)
-Iterator for Finite Difference Analysis
+    finite_difference_analysis(adjoint_airfoil_problem::AdjointProblem; idxs = all) -> (dJ, [dCD, dCL])
+
+One-sided finite differences of the objective and of `[CD, CL]` for the design
+parameters `idxs`, with the signed steps `perturbation_steps(adesign, solver.δ)`.
+The design is meshed once with the case's `AirfoilMesh` (`MeshFiles/baseline...`),
+and every perturbed design deforms that mesh, as the adjoint gradient does
+(`perturbed_airfoil_model`). Writes `FD/FD_gradient.csv`.
 """
 function finite_difference_analysis(adjoint_airfoil_problem::AdjointProblem; idxs::Vector{Int64}=Int64[])
     @unpack timesol, adesign, J, vbcase, solver= adjoint_airfoil_problem
     @unpack thick_penalty = solver
-    order = fe_order(vbcase)
 
     tsol = timesol[1]
 
@@ -13,12 +17,7 @@ function finite_difference_analysis(adjoint_airfoil_problem::AdjointProblem; idx
     mkpath(fddir)
 
     airfoil_case = vbcase
-    w = get_DesignParameters(adesign)
-
-    meshinfo = airfoil_case.meshp.meshinfo
-    physicalp =airfoil_case.simulationp.physicalp
-
-    Ndes = length(w) #number of design parameters
+    Ndes = length(design_parameters(adesign)) #number of design parameters
 
     if isempty(idxs)
         idxs = collect(1:1:Ndes)
@@ -26,24 +25,11 @@ function finite_difference_analysis(adjoint_airfoil_problem::AdjointProblem; idx
         @assert maximum(idxs) <= Ndes "The IDX of Finite Difference has to be in the range of tha maximum number of design parameters; maximum(idxs) = $(maximum(idxs)), Number of design parameters: $Ndes"
     end
 
-    
-    δ = solver.δ #0.001
-    shift = CSTweights(Int(Ndes/2), δ)
-    shiftv =   vcat(shift)
-    
-    #create the new airfoil model from the weights w
-    adesign = create_AirfoilDesign(adesign,w)
+    shiftv = perturbation_steps(adesign, solver.δ)   # outward: +δ on the upper surface, -δ on the lower
 
-    model = generate_model(adesign, 0, 0.0, meshinfo, physicalp, "MeshFiles")
-
-     #modelname = create_msh(meshinfo,adesign, physicalp ; iter = 0)
-     #model = GmshDiscreteModel(modelname)
-     
-    writevtk(model, joinpath(fddir,"model_FD_0"))
-    am =  AirfoilModel(model, airfoil_case)
+    am = AirfoilModel(adesign, airfoil_case; name="baseline")
+    writevtk(am.problem.model, joinpath(fddir,"model_FD_0"))
     filename = joinpath(fddir, "FD_0")
-
-   
 
     uh0,ph0 = solve_inc_primal(am, airfoil_case, filename, tsol; solverp=solver.solverp)
     fval0, CLCD0 = obj_fun(am, airfoil_case, uh0,ph0,thick_penalty, J)
@@ -81,13 +67,12 @@ Re-solve the primal flow on each perturbed geometry, for the finite-difference
 gradient.
 
 The perturbed geometries come from [`perturbed_airfoil_model`](@ref), i.e. from
-the *same* code path the adjoint sensitivity uses. With
-`AdjSolver.mesh_motion = true` that means both sides of an FD-vs-adjoint
-comparison see meshes with identical topology, differing only by the node
-displacement being differentiated. Remeshing each perturbation instead
-(`mesh_motion = false`) injects a mesh-dependent difference into `ΔJ` that is
-unrelated to the shape derivative and that, at the small `δ` an FD check needs,
-can be the same order as the signal.
+the *same* code path the adjoint sensitivity uses: both sides of an
+FD-vs-adjoint comparison see meshes with identical topology, differing only by
+the node displacement being differentiated. Remeshing each perturbation instead
+would inject a mesh-dependent difference into `ΔJ` that is unrelated to the
+shape derivative and that, at the small `δ` an FD check needs, can be the same
+order as the signal (Gmsh's unstructured meshes are not even deterministic).
 """
 function iterate_fd(shift::Vector{Float64}, idxs::Vector{Int64}, adesign::AirfoilDesign, am0::AirfoilModel, airfoil_case::Airfoil,tsol::Symbol,thick_penalty, J::Function, solver::AdjSolver)
     fddir = "FD"
@@ -106,7 +91,7 @@ function iterate_fd(shift::Vector{Float64}, idxs::Vector{Int64}, adesign::Airfoi
 
         println("Perturbation Domain $i")
 
-        am_tmp, _ = perturbed_airfoil_model(adesign, i, ss, am0, airfoil_case, solver, "MeshPerturb")
+        am_tmp, _ = perturbed_airfoil_model(adesign, i, ss, am0, airfoil_case, solver)
 
         filename = joinpath(fddir, "FD_$(i)")
 

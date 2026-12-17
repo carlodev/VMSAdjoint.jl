@@ -11,3 +11,8 @@ for mod in (ParametersAdj, Interfaces, Equations, IncompressibleSolvers, Iterato
         @eval export $name
     end
 end
+
+# AirfoilGmsh's mesh options, which AirfoilMesh takes. Not its QUAD and TRI, which Gridap exports too: write
+# DomainInfo(elements = :quad) or :tri.
+using AirfoilGmsh: DomainMeshDivisions, DomainDivision, DomainInfo, BoundaryLayer, HybridSizes
+export DomainMeshDivisions, DomainDivision, DomainInfo, BoundaryLayer, HybridSizes

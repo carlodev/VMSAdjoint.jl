@@ -8,7 +8,6 @@ using GridapSolvers
 using VMSAdjoint.IncompressibleSolvers: ConstantInTime, time_average_fields,
     full_mask, wall_normal_mask, boundary_vector, set_free_values!,
     linear_solver, SolverContext, schur_biform
-using VMSAdjoint.IteratorTools: bounds_w
 using VMSAdjoint.IncompressibleSolvers: picard_stalled
 
 @testset "VMSAdjoint.jl" begin
@@ -118,27 +117,49 @@ using VMSAdjoint.IncompressibleSolvers: picard_stalled
         @test !picard_stalled([1.0, 0.1, 0.09, 0.11, 0.08, 0.1, 0.04], p)   # best 0.04 < 0.5 · 0.1
     end
 
-    @testset "mesh motion options" begin
-        @test AdjSolver().mesh_motion === true
-        @test AdjSolver(mesh_motion=false).mesh_motion === false
+    @testset "AdjSolver options" begin
+        @test AdjSolver().bounds == (;)          # AirfoilTools' default_bounds
         @test AdjSolver(mesh_stiffening=2.0).mesh_stiffening == 2.0
         @test_throws Exception AdjSolver(mesh_stiffening=-1.0)
     end
 
-    @testset "CST bounds honour DesignBounds" begin
-        Nhalf = 5
-        cstd = AirfoilCSTDesign(CSTGeometry(cstw=CSTweights(Nhalf, 0.2)), 40)
-        bounds = DesignBounds(upper=1.5, lower=-1.5, nose=0.08, cross=0.15)
-        lb, ub = bounds_w(cstd, 2 * Nhalf, bounds)
-        @test length(lb) == length(ub) == 2 * Nhalf
-        @test all(ub .> lb)
-        @test lb[1:3] == fill(0.08, 3)             # leading-edge suction weights >= nose
-        @test lb[4:Nhalf] == fill(-0.15, Nhalf - 3) # remaining suction weights >= -cross
-        @test all(lb[Nhalf+1:end] .== -1.5)         # pressure side >= lower
-        @test all(ub[1:Nhalf] .== 1.5)              # suction side <= upper
-        # user values are actually consumed
-        lb2, ub2 = bounds_w(cstd, 2 * Nhalf, DesignBounds(upper=0.7, lower=-0.7))
-        @test all(ub2[1:Nhalf] .== 0.7) && all(lb2[Nhalf+1:end] .== -0.7)
+    @testset "design parameters" begin
+        ap = AirfoilPoints(read_airfoil(joinpath(@__DIR__, "..", "examples", "n0012.csv"))...; closing_tol=0)
+        # an odd count: 3 control points on the upper surface, 2 on the lower
+        rbfd = RBFDesign(RBFGeometry(ControlPoints([0.2, 0.5, 0.8], [0.3, 0.7]),
+            RBFFunctionLocalSupport(RBF_CP4, 0.25)), ap)
+        @test perturbation_steps(rbfd, 1e-3) == [1e-3, 1e-3, 1e-3, -1e-3, -1e-3]   # outward on both sides
+        w = design_parameters(rbfd)
+        @test design_parameters(perturbed_design(rbfd, 2, 0.01)) ≈ w + [0, 0.01, 0, 0, 0]
+        @test design_parameters(rbfd) == w                                  # the design is not mutated
+
+        @test design_bounds(rbfd, (;)) == default_bounds(rbfd)
+        @test design_bounds(rbfd, (upper=0.2,)) == default_bounds(rbfd; upper=0.2)
+        @test design_bounds(rbfd, (zeros(5), ones(5))) == (zeros(5), ones(5))
+        @test_throws DimensionMismatch design_bounds(rbfd, (zeros(4), ones(4)))
+
+        cst = CSTDesign(ap, 4, 3)
+        @test perturbation_steps(cst, 0.1) == [fill(0.1, 4); fill(-0.1, 3)]
+        lb, ub = design_bounds(cst, (Δnose=0.05,))
+        @test length(lb) == length(ub) == 7 && all(lb .< ub)
+    end
+
+    @testset "thickness penalty" begin
+        ap = AirfoilPoints(read_airfoil(joinpath(@__DIR__, "..", "examples", "n0012.csv"))...; closing_tol=0)
+        @test thickness_penalty(ap, ThickPenalty(active=false)) == 0.0
+        @test thickness_penalty(ap, ThickPenalty()) == 0.0                  # 12 % thick: far above 0.005
+        # a sheet thinner than min_thickness is penalized, by a weight that the options set
+        x = collect(LinRange(0.0, 1.0, 41))
+        thin = AirfoilPoints(x, 0.001 .* sin.(π .* x), x, -0.001 .* sin.(π .* x))
+        p1 = thickness_penalty(thin, ThickPenalty())
+        @test p1 > 0
+        @test thickness_penalty(thin, ThickPenalty(weight=2000.0)) ≈ 2p1
+        # the penalty is measured in the design frame: rotating the airfoil changes nothing
+        @test thickness_penalty(rotate(thin, deg2rad(10)), ThickPenalty()) ≈ p1 rtol = 1e-8
+    end
+
+    @testset "mesh pipeline" begin
+        include("meshes.jl")
     end
 
     @testset "mesh motion" begin

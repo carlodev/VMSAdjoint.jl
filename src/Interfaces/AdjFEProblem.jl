@@ -9,17 +9,17 @@ full_mask(D::Int) = ntuple(_ -> true, D)
 wall_normal_mask(D::Int) = ntuple(i -> i == 2, D)
 
 """
-    AdjFEProblem(model, simcase; sides=("airfoil",))
+    AdjFEProblem(model, simcase; sides = side_tags(model))
 
 Build the [`AdjFEProblem`](@ref) of `model`: the adjoint test spaces, the
 volume measure, SVMS's stabilization coefficients and one SVMS `WallForce` per
-tag in `sides`. D, the order and ν come from `simcase`.
+side of the airfoil, from the mesh tags. D, the order and ν come from `simcase`.
 
 The Dirichlet tags of the adjoint velocity space are, in this order,
 `airfoil`, `outlet`, `limits`: the trial spaces list their values in the same
 order.
 """
-function ParametersAdj.AdjFEProblem(model, simcase::Airfoil; sides=("airfoil",))
+function ParametersAdj.AdjFEProblem(model, simcase::Airfoil; sides=side_tags(model))
     order = fe_order(simcase)
     D = space_dim(simcase)
     (; ν) = physical_params(simcase)

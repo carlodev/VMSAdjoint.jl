@@ -1,17 +1,86 @@
-abstract type MeshStructure end
-struct Structured   <: MeshStructure end
-struct Unstructured <: MeshStructure end
+#############################################################################
+# The mesh of an airfoil: AirfoilGmsh's options
+#############################################################################
 
+const MeshOption = Union{DomainMeshDivisions,DomainInfo,BoundaryLayer,HybridSizes}
 
 """
-    AirfoilNormals(nu,nl)
+    AirfoilMesh(options...; folder = "MeshFiles")
 
-upper and lower sides normals
+How VA meshes an airfoil, with AirfoilGmsh: its options, in any order and each at most once:
+- `DomainMeshDivisions`: the node counts (airfoil surfaces, leading edge, wake, ...);
+- `DomainInfo`: the domain, the angle of attack `AoA`, the element type (`elements = :quad` or `:tri`), structured or
+  hybrid (`hybrid`), the boundary layer of a hybrid mesh (`bl_mesh`);
+- `BoundaryLayer`: the stretched cells at the wall (the refinement band of the structured mesh);
+- `HybridSizes`: the element sizes of a hybrid mesh, which it requires (default `HybridSizes()`).
+
+A missing option takes AirfoilGmsh's default, except `DomainInfo`, which defaults to `DomainInfo(dimension = 2)`:
+AirfoilGmsh's own default is 3D. The `.geo` and `.msh` files are written in `folder`.
+
+The angle of attack is `DomainInfo.AoA` ([`angle_of_attack`](@ref)): AirfoilGmsh rotates the airfoil nose up about
+the origin, and the free stream is along +x.
+
+A mesh has one element type, as Gridap needs:
+- structured C-mesh (`hybrid = false`): `elements = :quad` or `:tri`;
+- hybrid mesh (`hybrid = true`), a boundary layer inside an unstructured far field: `elements = :tri`, or
+  `elements = :quad` with `bl_mesh = :structured`. A `:field` boundary layer recombined into quadrilaterals leaves a
+  few triangles, which GridapGmsh cannot read, so that combination is refused.
+
+AirfoilGmsh's README, "The meshes of VMSAdjoint", gives the options of the two meshes VA built with its own Gmsh code
+before AirfoilGmsh.
+```julia
+# structured C-mesh of triangles
+AirfoilMesh(DomainInfo(dimension = 2, AoA = 2.5, C = 8.0, L = 8.0, elements = :tri),
+            BoundaryLayer(H_levels = 0.35, N_levels = 50, G = 1.15))
+# triangles with a boundary layer inside an unstructured far field
+AirfoilMesh(DomainInfo(dimension = 2, AoA = 2.5, C = 3.0, L = 3.0, elements = :tri, hybrid = true),
+            BoundaryLayer(H_levels = 0.01, N_levels = 24, G = 1.12), HybridSizes())
+```
 """
-struct AirfoilNormals
-    nu::Vector{Vector{Float64}}
-    nl::Vector{Vector{Float64}}
+struct AirfoilMesh <: MeshInfo
+    divisions::DomainMeshDivisions
+    domain::DomainInfo
+    boundary_layer::BoundaryLayer
+    sizes::Union{Nothing,HybridSizes}
+    folder::String
+    function AirfoilMesh(divisions::DomainMeshDivisions, domain::DomainInfo, boundary_layer::BoundaryLayer,
+                         sizes::Union{Nothing,HybridSizes}, folder::AbstractString)
+        domain.hybrid || sizes === nothing ||
+            throw(ArgumentError("HybridSizes applies to hybrid meshes only: set DomainInfo(hybrid = true)"))
+        if domain.hybrid && domain.elements isa AirfoilGmsh.QUAD && domain.bl_mesh === :field
+            throw(ArgumentError("a hybrid mesh of quadrilaterals needs DomainInfo(bl_mesh = :structured): a :field " *
+                                "boundary layer recombined into quadrilaterals leaves triangles, and Gridap reads one " *
+                                "element type per mesh. Use elements = :tri, or bl_mesh = :structured"))
+        end
+        sizes = domain.hybrid && sizes === nothing ? HybridSizes() : sizes
+        return new(divisions, domain, boundary_layer, sizes, String(folder))
+    end
 end
+
+function AirfoilMesh(options::MeshOption...; folder::AbstractString = "MeshFiles")
+    function option(::Type{T}, default) where {T}
+        given = filter(o -> o isa T, options)
+        length(given) <= 1 || throw(ArgumentError("AirfoilMesh: $(length(given)) options of type $T given, at most one"))
+        return isempty(given) ? default : only(given)
+    end
+    return AirfoilMesh(option(DomainMeshDivisions, DomainMeshDivisions()), option(DomainInfo, DomainInfo(dimension = 2)),
+                       option(BoundaryLayer, BoundaryLayer()), option(HybridSizes, nothing), folder)
+end
+
+"""
+    angle_of_attack(mesh::AirfoilMesh)
+    angle_of_attack(case)
+
+The angle of attack, in degrees, of a mesh, or of a flow case through its `AirfoilMesh`: the airfoil is rotated
+nose up by it about the origin, and the free stream is along +x.
+"""
+angle_of_attack(m::AirfoilMesh) = m.domain.AoA
+angle_of_attack(case::VelocityBoundaryCase) = angle_of_attack(mesh_params(case).meshinfo)
+
+
+#############################################################################
+# The finite-element setting on one mesh
+#############################################################################
 
 """
     AdjFEProblem
@@ -29,10 +98,11 @@ primal, on one mesh; built by `AdjFEProblem(model, simcase)`.
   `degree = 2·order`, as SVMS.
 - `stab_coeff`: SVMS's `compute_stab_coeff(simcase, Ω, D)`, which depends on
   the mesh only.
-- `sides`: `tag => WallForce(model, tag, order, ν)` (SVMS), whose measure `dΓ`
-  and normal `n_Γ` (from the body into the fluid) serve the force integral and
-  the gradient integrals. Only `airfoil` until the meshes carry the side tags;
-  no code assumes a number of sides.
+- `sides`: `tag => WallForce(model, tag, order, ν)` (SVMS), one per side of the
+  airfoil, from the mesh tags (`side_tags`): `airfoil_top`, `airfoil_bottom`
+  and, on a blunt trailing edge, `airfoil_base`. Their measure `dΓ` and normal
+  `n_Γ` (from the body into the fluid) serve the force integral and the
+  gradient integrals. No code assumes a number of sides.
 
 Immutable: a new design is a new mesh, hence a new object. It holds no
 solution data: the solvers return their fields, and the callers pass them on.
@@ -53,69 +123,32 @@ end
 """
     AirfoilModel
 
-- `ap`: the airfoil surface nodes of the mesh, split into top and bottom (in the mesh frame)
-- `model`: the mesh
-- `an`: the outward normals at those nodes
-- `surface`: indices of the top and bottom nodes among the airfoil boundary nodes,
-  to sample fields on them (`get_nodes_idx`)
-- `problem`: the [`AdjFEProblem`](@ref) of the mesh
-- `mesh_motion`: the mesh-motion operator of the mesh, built on first use
-  (`mesh_motion_cache!`) and shared by every perturbation of this baseline
+The mesh of one airfoil, and VA's finite-element setting on it:
+- `airfoil`: the airfoil the mesh is of: the points of the design (`AirfoilPoints`), in physical coordinates, before
+  the rotation by the angle of attack. They come from the design, never from the mesh.
+- `problem`: the [`AdjFEProblem`](@ref) of the mesh: the model, the spaces, the measures and the sides.
+- `mesh_motion`: the mesh-motion operator of the mesh, built on first use (`mesh_motion_cache!`) and shared by every
+  deformation of this mesh.
 
-`ap`, `an` and `surface` come from a geometric split of the mesh nodes, which
-goes once the sides come from the mesh tags.
+Built by `AirfoilModel(airfoil, case)` (mesh the airfoil with AirfoilGmsh) or `AirfoilModel(airfoil, mesh, case)` (a
+`.geo` or `.msh` file, or a model): see `Interfaces/Meshes.jl`.
 """
-struct AirfoilModel{TM,TS,TP<:AdjFEProblem}
-    ap::AirfoilPoints
-    model::TM
-    an::AirfoilNormals
-    surface::TS
+struct AirfoilModel{TA<:AirfoilPoints,TP<:AdjFEProblem}
+    airfoil::TA
     problem::TP
     mesh_motion::Base.RefValue{Any}
 end
 
-"""
-    AirfoilScalar
 
-General structure for a scalar value on the surface of the airfoil (Cp or Cf)
-"""
-struct AirfoilScalar
-    uval::Vector{Float64}
-    lval::Vector{Float64}
-end
-
-
-function AirfoilScalar(am::AirfoilModel)
-    nu = length(am.ap.xu)
-    nl = length(am.ap.xl)
-    return AirfoilScalar(zeros(nu), zeros(nl))
-end
+#############################################################################
+# Optimization settings
+#############################################################################
 
 """
-    DesignBounds
-
-Bounds on the design variables; consumed by `bounds_w` (one method per
-parametrization).
-
-- RBF designs use `upper`, `lower`, `Δy`.
-- CST designs use `upper`/`lower` as the main weight bounds plus:
-  `nose` — minimum magnitude of the three leading-edge weights (keeps a
-  round nose), and `cross` — how far the remaining weights of one side may
-  cross zero towards the other side.
-"""
-@with_kw struct DesignBounds
-    upper::Float64=0.5
-    lower::Float64=-0.5
-    Δy::Float64=0.005
-    nose::Float64=0.08
-    cross::Float64=0.15
-end
-
-"""
-IdF(y) 
+IdF(y)
     Identity function - regularization not happening
 """
-function IdF(x::Vector{Float64}, y::Vector{Float64}) 
+function IdF(x::Vector{Float64}, y::Vector{Float64})
     return y
 end
 
@@ -125,40 +158,30 @@ end
     fun::Function = IdF
 end
 
-function thickness_penalty_default(pp; tmin=0.005, α=1_000.0)
-    @assert α>0.0 "α has to be positive, α = $α not valid"
+"""
+    ThickPenalty(; active = true, min_thickness = 0.005, weight = 1000.0)
 
-    xx, yu,yl = pp
-
-    # Calculate thickness
-    Δy = yu - yl
-
-    # Check for minimum thickness violations
-    thickness_violations = tmin .- Δy
-    violations_locations = findall(thickness_violations.>0)
-    !isempty(violations_locations) && println("Violations Locations x= $(xx[violations_locations])")
-
-    #Σviolations^2
-    penalty = sum((violation > 0) ? violation^2 : 0.0 for violation in thickness_violations)
-
-
-    if isnan(penalty) || isinf(penalty)
-        @error "Invalid penalty value detected. Check airfoil coordinates."
-        return α   # Return a large penalty for invalid configurations
-    end
-
-    return penalty * α
+The minimum-thickness penalty added to the objective: AirfoilTools' `thickness_penalty` of the design's points,
+`weight * Σ max(min_thickness - t(x), 0)²` over 201 chordwise stations. It is evaluated in the design frame (unit
+chord), so it does not depend on the angle of attack. It is zero where the airfoil is at least `min_thickness` thick,
+and everywhere when `active = false`. See `thickness_penalty(ap, tp)`.
+"""
+Base.@kwdef struct ThickPenalty
+    active::Bool = true
+    min_thickness::Float64 = 0.005
+    weight::Float64 = 1000.0
 end
 
 """
-    ThickPenalty
+    thickness_penalty(ap::AirfoilPoints, tp::ThickPenalty)
+    thickness_penalty(am::AirfoilModel, tp::ThickPenalty)
 
-Contains info on the thickness penalty constraint
+The penalty `tp` of the airfoil `ap` (of the airfoil of `am`): AirfoilTools' `thickness_penalty` with the settings of
+`tp`, or 0 when `tp` is inactive.
 """
-@with_kw struct ThickPenalty
-    valid::Bool=true #decide to compute or not the penalty based on airfoil points
-    thickness_penalty::Function= thickness_penalty_default
-end
+AirfoilTools.thickness_penalty(ap::AirfoilPoints, tp::ThickPenalty) =
+    tp.active ? thickness_penalty(ap; min_thickness = tp.min_thickness, weight = tp.weight) : 0.0
+AirfoilTools.thickness_penalty(am::AirfoilModel, tp::ThickPenalty) = thickness_penalty(am.airfoil, tp)
 
 
 """
@@ -243,58 +266,29 @@ bounds, the thickness penalty, the regularization, the NLopt algorithm and the
 mesh motion. The solver settings are `solverp`, an
 [`AdjointSolverParameters`](@ref).
 
-`mesh_motion` selects how the perturbed geometries of the sensitivity loop are
-obtained:
-- `true`  (default) deform the baseline mesh — no Gmsh call per design
-          parameter, guaranteed topology match, exact mesh velocity
-- `false` regenerate the mesh with Gmsh for every perturbation (previous
-          behaviour; the fallback when a design step is too large to deform)
+- `bounds`: the bounds of the design parameters, either keywords for
+  AirfoilTools' `default_bounds` of the design, as a named tuple (e.g.
+  `(; upper = 0.3, Δy = 0.01)` for an RBF design; `(;)`, the default, takes its
+  defaults), or the bounds themselves, a tuple `(lb, ub)` of vectors.
+- `mesh_stiffening` is the exponent χ of the cell-wise mesh stiffness
+  `(V_max/V_cell)^χ` of the mesh motion; raise it if boundary-layer cells
+  distort, lower it towards 0 for a plain harmonic extension.
 
-`mesh_stiffening` is the exponent χ of the cell-wise mesh stiffness
-`(V_max/V_cell)^χ` used by the deformation; raise it if boundary-layer cells
-distort, lower it towards 0 for a plain harmonic extension.
+Every perturbed and updated airfoil deforms a baseline mesh: the gradient and the
+finite differences see meshes of identical topology, which differ only by the
+displacement being differentiated. A design update is remeshed only when the
+deformed mesh fails the quality check (`design_model`).
 """
 @with_kw struct AdjSolver
     δ::Float64=0.0001 #Perturbation of the design parameters for finite differences
-    bounds::DesignBounds = DesignBounds()
+    bounds::Union{NamedTuple,Tuple{AbstractVector{<:Real},AbstractVector{<:Real}}} = NamedTuple()
     thick_penalty::ThickPenalty=ThickPenalty()
     regularization::Regularization=Regularization()
     opt_alg::Symbol = :LD_LBFGS
-    mesh_motion::Bool = true
     mesh_stiffening::Float64 = 1.0
     solverp::AdjointSolverParameters = AdjointSolverParameters()
     @assert mesh_stiffening >= 0.0 "mesh_stiffening (χ) must be non-negative"
 end
-
-@with_kw struct MeshSize
-    BL_fl::Float64 = 1e-4 #fist layer height
-    BL_tt::Float64 = 0.02 #total thickness
-    airfoil_divisions::Int64 = 301
-    meshref::Real=1.0 #increase it, and it wil increase the resolution. Put = 0 and it will be very coarse, useful to debug
-    H::Real = 8
-    Lback::Real = 8
-    curv_turn_deg::Float64 = 5.0 #max turning angle (deg) of one airfoil surface element; 0 ⇒ uniform sizing
-    @assert curv_turn_deg >= 0.0 "curv_turn_deg must be non-negative (0 disables curvature-based sizing)"
-end
-
-"""
-    AirfoilMesh{Structured|Unstructured}
-
-Mesh recipe for the airfoil domain. Supported element types:
-- `Structured`:   `:TRI` or `:QUAD` (transfinite C-type mesh, optionally recombined)
-- `Unstructured`: `:TRI` only (a quad/mixed unstructured mesh cannot be read by GridapGmsh)
-
-The combination is validated in `create_msh`; CST designs additionally require a
-`Structured` mesh (see `validate_mesh_config`).
-"""
-@with_kw struct AirfoilMesh{S<:MeshStructure} <:MeshInfo
-    elements::Symbol=:TRI
-    AoA::Real #Angle of Attack - degrees
-    folder::String="MeshFiles"
-    MS::MeshSize = MeshSize()
-end
-
-# AirfoilMesh(; kwargs...) = AirfoilMesh{Structured}(; kwargs...) #Default Constructor for AirfoilMesh
 
 
 """
@@ -336,8 +330,9 @@ The results of one iteration of the optimization:
 - `fgrad`: ∂J/∂βv, the gradient of the objective with respect to `βv`
 - `airfoil_model`: the [`AirfoilModel`](@ref) of the design
 - `bc_adj`: the adjoint boundary value on the airfoil, -dJ/d[CD, CL]
-- `pressure_distribution`: Cp on the top and bottom surfaces
 - `uh`, `ph`, `uhadj`, `phadj`: the primal and adjoint fields
+
+Cp and Cf are SVMS's (its surface export), not VA's.
 """
 struct AdjSolution{TA<:AirfoilModel,TU,TP,TUA,TPA}
     iter::Int64
@@ -347,13 +342,8 @@ struct AdjSolution{TA<:AirfoilModel,TU,TP,TUA,TPA}
     fgrad::Vector{Float64}
     airfoil_model::TA
     bc_adj::Vector{Float64}
-    pressure_distribution::AirfoilScalar
     uh::TU
     ph::TP
     uhadj::TUA
     phadj::TPA
 end
-
-
-
-

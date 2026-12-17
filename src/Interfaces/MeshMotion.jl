@@ -3,10 +3,10 @@
 #############################################################################
 #
 # The shape-sensitivity loop needs, for every design parameter, the mesh
-# corresponding to a perturbed geometry. Regenerating it with Gmsh costs a full
-# mesh generation per design parameter per optimizer iteration, is serial, and
-# — for unstructured meshes — does not preserve the mesh topology, which is why
-# CST designs were previously restricted to structured meshes.
+# corresponding to a perturbed geometry, and the optimization a mesh for every
+# design update. Regenerating them with Gmsh costs a full mesh generation each,
+# is serial, and, for unstructured meshes, does not preserve the mesh topology:
+# Gmsh's unstructured meshes are not even deterministic.
 #
 # Deforming the baseline mesh instead removes all three problems:
 #
@@ -29,38 +29,17 @@
 #############################################################################
 
 """
-    chordwise_interpolant(x, y)
+    MeshQualityError(msg)
 
-Linear interpolant of `y(x)` over airfoil surface stations, tolerant of how the
-station arrays actually arrive.
-
-`AirfoilPoints` are not guaranteed to be sorted or unique: coordinate files are
-commonly ordered trailing-edge → leading-edge → trailing-edge (so one side runs
-backwards), and the leading/trailing edge point is frequently repeated. The
-stations are therefore sorted and de-duplicated before the interpolant is built.
-Dropping a repeated station is safe here: both copies sit at the same chordwise
-location, where the surface displacement of either parametrization is pinned.
-
-Extrapolation is flat, so query points marginally outside the sampled chord
-(mesh nodes at a rounded leading edge) pick up the nearest station's value
-rather than diverging.
+A deformed mesh failed the quality check of [`deform_model`](@ref): a cell
+tangled, or its volume changed too much. A design update then remeshes the
+design instead (`design_model`); a perturbation for a gradient or a finite
+difference is too large and must be reduced.
 """
-function chordwise_interpolant(x::AbstractVector, y::AbstractVector)
-    length(x) == length(y) || throw(ArgumentError(
-        "chordwise stations and values have different lengths ($(length(x)) vs $(length(y)))"))
-
-    perm = sortperm(x)
-    xs, ys = collect(float.(x[perm])), collect(float.(y[perm]))
-
-    keep = [1]
-    for i in 2:length(xs)
-        xs[i] > xs[keep[end]] + 1e-12 && push!(keep, i)
-    end
-    length(keep) >= 2 || throw(ArgumentError(
-        "airfoil surface has fewer than 2 distinct chordwise stations"))
-
-    return linear_interpolation(xs[keep], ys[keep], extrapolation_bc=Flat())
+struct MeshQualityError <: Exception
+    msg::String
 end
+Base.showerror(io::IO, e::MeshQualityError) = print(io, "MeshQualityError: ", e.msg)
 
 """
     airfoil_surface_displacement(ap0::AirfoilPoints, ap1::AirfoilPoints, AoA)
@@ -68,20 +47,18 @@ end
 Displacement field on the airfoil surface taking geometry `ap0` to `ap1`, as a
 callable `x -> VectorValue{2}` in the *mesh* frame.
 
-Both supported parametrizations perturb a design parameter by a purely *vertical*
-displacement of the surface in the airfoil-fixed design frame: CST changes a
-weight, which moves `y(x)` at fixed `x`; RBF morphs with an explicitly vertical
-`[0, δ]` displacement. So the surface displacement is fully described by `Δy(x)`
-per side, and is rotated into the mesh frame by the angle of attack.
+AirfoilTools' designs move a surface vertically in the design frame (at fixed
+`x`), so the surface displacement is fully described by `Δy(x)` per side, and is
+rotated into the mesh frame by the angle of attack (the mesh is the airfoil
+rotated nose up by `AoA` about the origin, as AirfoilGmsh makes it).
 
-The two geometries need not share a chordwise distribution — `Δy` is formed by
-resampling `ap1` onto the baseline stations of `ap0` — which matters for CST,
-whose `perturb_DesignParameter` rebuilds the point set from the weights rather
-than reusing the baseline `x` array.
+The two geometries need not share a chordwise distribution: `Δy` is formed by
+resampling `ap1` onto the baseline stations of `ap0`, with AirfoilTools'
+`chordwise_interpolant`.
 
 The upper/lower side of a query point is decided by which baseline surface it is
 closer to, not by the sign of `y`: on a cambered airfoil the lower surface can
-sit above `y = 0`.
+sit above `y = 0`. Phase 3 replaces this lookup with Dirichlet data per side tag.
 """
 function airfoil_surface_displacement(ap0::AirfoilPoints, ap1::AirfoilPoints, AoA::Real)
     itp = chordwise_interpolant
@@ -91,12 +68,12 @@ function airfoil_surface_displacement(ap0::AirfoilPoints, ap1::AirfoilPoints, Ao
     Δyl = itp(ap0.xl, yl1.(ap0.xl) .- ap0.yl)
     yu0, yl0 = itp(ap0.xu, ap0.yu), itp(ap0.xl, ap0.yl)
 
-    AoAf = Float64(AoA)
+    α = deg2rad(Float64(AoA))
 
     return function (x)
-        xd, yd = rotate_points([x[1], x[2]], -AoAf)          # mesh frame -> design frame
+        xd, yd = rotate((x[1], x[2]), α)                     # mesh frame -> airfoil frame
         Δy = abs(yd - yu0(xd)) <= abs(yd - yl0(xd)) ? Δyu(xd) : Δyl(xd)
-        dx, dy = rotate_points([0.0, Float64(Δy)], AoAf)     # design frame -> mesh frame
+        dx, dy = rotate((0.0, Float64(Δy)), -α)              # airfoil frame -> mesh frame
         return VectorValue(dx, dy)
     end
 end
@@ -210,7 +187,7 @@ Return the [`MeshMotionCache`](@ref) of `am`, building it and storing it in
 """
 function mesh_motion_cache!(am::AirfoilModel, D::Int, χ::Float64=1.0)
     if isnothing(am.mesh_motion[])
-        am.mesh_motion[] = mesh_motion_cache(am.model, D, χ)
+        am.mesh_motion[] = mesh_motion_cache(am.problem.model, D, χ)
     end
     return am.mesh_motion[]::MeshMotionCache
 end
@@ -302,9 +279,10 @@ Mesh validity is checked before the deformed model is returned:
 - always: no cell may shrink below `min_volume_ratio` of its baseline volume,
   nor grow beyond `1/min_volume_ratio`.
 
-An invalid deformation raises rather than silently producing a garbage
-sensitivity. If a legitimate design step trips it, the displacement is too large
-for a single extension — reduce the step or fall back to remeshing.
+An invalid deformation throws a [`MeshQualityError`](@ref) rather than silently
+producing a garbage sensitivity. If a legitimate design step trips it, the
+displacement is too large for a single extension: reduce the step, or remesh
+(a design update does, `design_model`).
 """
 function deform_model(model, dh, D::Int; min_volume_ratio::Float64=0.1, check_tangling::Bool=true)
     grid = Gridap.Geometry.get_grid(model)
@@ -345,9 +323,9 @@ function validate_deformed_model(model0, model1, min_volume_ratio::Float64, chec
         a1 = cell_signed_areas(model1)
         if !isnothing(a0) && !isnothing(a1)
             tangled = findall(i -> sign(a1[i]) != sign(a0[i]), eachindex(a0))
-            isempty(tangled) || error(
+            isempty(tangled) || throw(MeshQualityError(
                 "Mesh deformation tangled $(length(tangled)) cell(s) (first: cell $(first(tangled))): " *
-                "the surface displacement is too large for a single harmonic extension.")
+                "the surface displacement is too large for a single harmonic extension."))
         end
     end
 
@@ -355,10 +333,10 @@ function validate_deformed_model(model0, model1, min_volume_ratio::Float64, chec
     v1 = get_cell_measure(Triangulation(model1))
     ratios = v1 ./ v0
     lo, hi = extrema(ratios)
-    (lo >= min_volume_ratio && hi <= 1 / min_volume_ratio) || error(
+    (lo >= min_volume_ratio && hi <= 1 / min_volume_ratio) || throw(MeshQualityError(
         "Mesh deformation distorted cell volumes by a factor in [$(round(lo, digits=4)), " *
         "$(round(hi, digits=4))], outside the accepted " *
-        "[$min_volume_ratio, $(1/min_volume_ratio)]: reduce the design step or remesh.")
+        "[$min_volume_ratio, $(1/min_volume_ratio)]: reduce the design step or remesh."))
 
     return nothing
 end
@@ -368,36 +346,33 @@ end
 #############################################################################
 
 """
-    deform_airfoil_mesh(am0, ap0, ap1, simcase; χ=1.0, min_volume_ratio=0.1)
+    deform_airfoil_mesh(am0, ap1, simcase; χ=1.0, min_volume_ratio=0.1) -> (model1, dh)
 
-Deform the mesh of `am0` so its airfoil boundary follows the geometry change
-from `ap0` to `ap1`. Returns `(model1, dh)`:
+Deform the mesh of `am0` so that its airfoil boundary follows the change from
+`am0.airfoil` to the airfoil `ap1` (`AirfoilPoints`, physical coordinates before
+the rotation by the angle of attack, as `airfoil_points(design)`). Returns:
 
-- `model1` — the deformed `DiscreteModel`, topologically identical to `am0.model`
-- `dh`     — the volume displacement field, an `FEFunction` valid over all of Ω
-             (including the airfoil boundary), which the sensitivity kernel
-             consumes directly as the mesh-velocity field.
-
-`ap0`/`ap1` must be the *design* point sets (`adesign.ap`), expressed in the
-airfoil-fixed design frame on a common chordwise distribution — NOT
-`am0.ap`, which holds the mesh surface nodes already rotated into the mesh
-frame by the angle of attack.
+- `model1`: the deformed `DiscreteModel`, topologically identical to the mesh of
+  `am0`, with the same tags; `AirfoilModel(ap1, model1, simcase)` is the model of `ap1`;
+- `dh`: the volume displacement field, an `FEFunction` valid over all of Ω
+  (including the airfoil boundary), which the sensitivity kernel consumes
+  directly as the mesh-velocity field.
 
 The mesh-motion operator is cached on `am0` after the first call, so a full
-`Ndes`-parameter sweep pays one assembly and one factorization in total.
+`Ndes`-parameter sweep pays one assembly and one factorization in total. A
+deformed mesh that fails the quality check throws a [`MeshQualityError`](@ref).
 """
-function deform_airfoil_mesh(am0::AirfoilModel, ap0::AirfoilPoints, ap1::AirfoilPoints,
-    simcase::Airfoil; χ::Float64=1.0, min_volume_ratio::Float64=0.1)
+function deform_airfoil_mesh(am0::AirfoilModel, ap1::AirfoilPoints, simcase::Airfoil;
+    χ::Float64=1.0, min_volume_ratio::Float64=0.1)
     D = space_dim(simcase)
-    (; AoA) = mesh_params(simcase).meshinfo
     D == 2 || throw(ArgumentError(
         "Mesh deformation currently builds the surface displacement from 2D airfoil " *
         "sections; 3D needs a spanwise-aware surface parametrization."))
 
     cache = mesh_motion_cache!(am0, D, χ)
-    dispfun = airfoil_surface_displacement(ap0, ap1, AoA)
+    dispfun = airfoil_surface_displacement(am0.airfoil, ap1, angle_of_attack(simcase))
     dh = solve_mesh_displacement(cache, dispfun, D)
-    model1 = deform_model(am0.model, dh, D; min_volume_ratio=min_volume_ratio)
+    model1 = deform_model(am0.problem.model, dh, D; min_volume_ratio=min_volume_ratio)
 
     return model1, dh
 end
