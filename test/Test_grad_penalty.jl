@@ -13,7 +13,7 @@ Starting from a NACA0012 finding the derivaties with the adjoint method
 
 
 
-fname = "../n0012.csv" #airfoil coordinates to load
+fname = "../examples/n0012.csv" #airfoil coordinates to load
 AoA = 2.5
 
 ap0 = get_airfoil_coordinates(joinpath(@__DIR__, fname))

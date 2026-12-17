@@ -23,7 +23,7 @@ using SegregatedVMSSolver.ParametersDef
 
 Define the physical parameters of the simulation
 ```julia
-fname = "n0012.csv" #file name with the coordinates to load
+fname = "examples/n0012.csv" #file name with the coordinates to load
 AoA = 2.5 #angle of attack, in degrees
 Re = 1000 #Reynolds number
 uin = [1.0,0.0] #inlet velocity
