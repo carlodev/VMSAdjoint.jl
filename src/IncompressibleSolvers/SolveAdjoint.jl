@@ -79,7 +79,8 @@ function solve_inc_adj_steady(am::AirfoilModel, simcase::Airfoil, d_boundary::Ve
     ϕu, ϕp = Gridap.solve(solver, op_adj)
 
     res_path = "Results_adj"
-    mkpath(res_path)
+    # `filename` may carry a directory
+    mkpath(isnothing(filename) ? res_path : joinpath(res_path, dirname(filename)))
 
     if !isnothing(filename)
         writevtk(Ω, joinpath(res_path, "$filename.vtu"); nsubcells=order,
@@ -143,7 +144,8 @@ function solve_inc_adj_unsteady(am::AirfoilModel, simcase::Airfoil, d_boundary::
     PH_ADJ = [copy(ph0_adj.free_values)]
 
     res_path = "Results_unsteady_primal"
-    mkpath(res_path)
+    # `filename` may carry a directory
+    mkpath(joinpath(res_path, dirname(filename)))
 
     time_vec = collect(t0:dt:tF)
     t_length = length(time_vec)

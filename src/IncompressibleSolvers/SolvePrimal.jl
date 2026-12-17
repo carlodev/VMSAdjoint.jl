@@ -319,7 +319,8 @@ function solve_inc_primal_unsteady(am::AirfoilModel, simcase::Airfoil, filename,
     PH = [copy(ph0.free_values)]
 
     res_path = "Results_unsteady_primal"
-    mkpath(res_path)
+    # `filename` may carry a directory (iterate_fd passes "FD/FD_i")
+    mkpath(joinpath(res_path, dirname(filename)))
 
     ctx = solver_context(simcase, am.params, P, Q; transient=true)
     lsolver = linear_solver(linear_backend, ctx)
