@@ -119,7 +119,9 @@ Build the [`SolverContext`](@ref) the `:block` backend needs. `τ = θ·dt` for 
 transient stage operator, `Inf` for a steady one.
 """
 function solver_context(simcase::Airfoil, params::Dict{Symbol,Any}, P, Q; transient::Bool)
-    @sunpack ν, dt, θ = simcase
+    (; ν) = physical_params(simcase)
+    (; dt) = time_params(simcase)
+    (; θ) = solver_params(simcase)
     @unpack dΩ = params
     return SolverContext(P=P, Q=Q, dΩ=dΩ, ν=ν, τ=transient ? θ * dt : Inf)
 end

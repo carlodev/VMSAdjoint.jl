@@ -131,7 +131,8 @@ function get_normals(model, params, tag)
 end
 
 function ParametersAdj.AirfoilModel(model, mcase::Airfoil; tag="airfoil")
-    @sunpack AoA, D = mcase
+    (; AoA) = mesh_params(mcase).meshinfo
+    D = space_dim(mcase)
     D == 2 || throw(ArgumentError(
         "3D meshes are not yet supported: mesh generation and airfoil surface " *
         "extraction are 2D-only (the solver and sensitivity kernels are dimension-generic)."))

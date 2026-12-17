@@ -98,7 +98,7 @@ The option string is the same one `SegregatedVMSSolver` uses, so options tuned
 there transfer unchanged.
 """
 function with_petsc(f::Function, simcase::Airfoil)
-    @sunpack petsc_options = simcase
+    (; petsc_options) = solver_params(simcase)
     GridapPETSc.with(args=split(petsc_options)) do
         f()
     end

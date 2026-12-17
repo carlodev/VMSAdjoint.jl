@@ -24,10 +24,11 @@ It provides the set of Adjoint Equations
 Symbol convention: O. Soto, & R. Lohner. (2004). On the Boundary Computation of Flow Sensitivities. https://doi.org/10.2514/6.2004-112
 """
 function equations_adjoint( simcase::Airfoil,params::Dict{Symbol,Any},::Val{:steady})
-    @sunpack ν, dt, D, θ = simcase
+    (; ν) = physical_params(simcase)
+    D = space_dim(simcase)
     @unpack uh,dΩ,Ω = params
 
-    stab_coeff = SegregatedVMSSolver.Equations.compute_stab_coeff(simcase,params)
+    stab_coeff = SegregatedVMSSolver.Equations.compute_stab_coeff(simcase, Ω, D)
     Tm = SegregatedVMSSolver.Equations.momentum_stabilization(uh, stab_coeff, simcase)
     Tc = SegregatedVMSSolver.Equations.continuity_stabilization(uh, stab_coeff, simcase)
 
@@ -58,12 +59,12 @@ end
 Unsteady Adjoint Equations
 """
 function equations_adjoint( simcase::Airfoil,params::Dict{Symbol,Any},::Val{:unsteady})
-    @sunpack ν, dt, D, θ = simcase
+    D = space_dim(simcase)
     @unpack uh,dΩ,Ω = params
 
     res_adj_s, rhs_adj_s = equations_adjoint( simcase,params,Val(:steady))
 
-    stab_coeff = SegregatedVMSSolver.Equations.compute_stab_coeff(simcase,params)
+    stab_coeff = SegregatedVMSSolver.Equations.compute_stab_coeff(simcase, Ω, D)
     Tm = SegregatedVMSSolver.Equations.momentum_stabilization(uh, stab_coeff, simcase)
 
 

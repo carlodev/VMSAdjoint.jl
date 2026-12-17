@@ -41,7 +41,7 @@ Value of the objective function `fun([CD, CL])`, augmented with the
 minimum-thickness penalty. Returns `(fitness + penalty, [CD, CL])`.
 """
 function obj_fun(am::AirfoilModel, vbcase::Airfoil, uh, ph, thick_penalty::ThickPenalty, fun::Function)
-    @sunpack order = vbcase
+    order = fe_order(vbcase)
     @unpack thickness_penalty, valid = thick_penalty
 
     dΓ, nΓ = airfoil_boundary!(am, order)

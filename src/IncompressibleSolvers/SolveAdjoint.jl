@@ -36,7 +36,8 @@ end
 #############################################################################
 
 function create_adjoint_spaces(model, simcase::Airfoil)
-    @sunpack order, D = simcase
+    order = fe_order(simcase)
+    D = space_dim(simcase)
     reffe_u_adj = ReferenceFE(lagrangian, VectorValue{D,Float64}, order)
     V_adj = TestFESpace(model, reffe_u_adj, conformity=:H1,
         dirichlet_tags=["airfoil", "outlet", "limits"],
@@ -54,7 +55,8 @@ end
 function solve_inc_adj_steady(am::AirfoilModel, simcase::Airfoil, d_boundary::Vector{Float64}, filename, uh, ph, linear_backend::Symbol=:cpu)
     @unpack params, model = am
     @unpack Ω = params
-    @sunpack order, D = simcase
+    order = fe_order(simcase)
+    D = space_dim(simcase)
 
     V_adj, Q_adj = create_adjoint_spaces(model, simcase)
     @info "Solving Steady Adjoint, airfoil boundary condition: $d_boundary"
@@ -111,9 +113,12 @@ function solve_inc_adj_unsteady(am::AirfoilModel, simcase::Airfoil, d_boundary::
     adj_transient_steps >= 0 || throw(ArgumentError(
         "adj_transient_steps must be non-negative, got $adj_transient_steps"))
     @unpack params, model = am
-    @sunpack D, order, t0, tF, θ, dt, time_window = simcase
-    @sunpack M = simcase # save a .vtu file every M steps
-    @sunpack matrix_freq_update = simcase # rebuild+refactorize the operator every N steps
+    D = space_dim(simcase)
+    order = fe_order(simcase)
+    (; t0, tF, dt, time_window) = time_params(simcase)
+    (; θ) = solver_params(simcase)
+    (; M) = solver_params(simcase) # save a .vtu file every M steps
+    (; matrix_freq_update) = solver_params(simcase) # rebuild+refactorize the operator every N steps
     @unpack Ω, UH = params
 
     V_adj, Q_adj = create_adjoint_spaces(model, simcase)
@@ -247,7 +252,8 @@ lengths this paper uses (`N ≈ 500`) that does not terminate in practical time.
 function store_wall_shear_correlation!(am::AirfoilModel, simcase::Airfoil, Uadj0, UH, UH_ADJ, time_vec, adj_transient_steps::Int=10)
     @unpack params, model = am
     @unpack nΓ, Γ, dΓ = params
-    @sunpack order, tF, dt, time_window = simcase
+    order = fe_order(simcase)
+    (; tF, dt, time_window) = time_params(simcase)
 
     V_prim, _ = create_primal_spaces(model, simcase)
     ∂ₙᵗ(u) = tangential_normal_derivative(u, nΓ)

@@ -15,7 +15,7 @@ mesh-deformation field is built; that part is dispatched through
 `compute_gradient`.
 """
 function compute_sensitivity(am0::AirfoilModel, am1::AirfoilModel, adesign::AirfoilDesign, IIDX::Int64, δ::Float64, simcase::Airfoil, thick_penalty::ThickPenalty, uh, uhadj; mesh_velocity=nothing)
-    @sunpack ν = simcase
+    (; ν) = physical_params(simcase)
     @unpack nΓ, dΓ = am0.params
 
     physicalp = simcase.simulationp.physicalp
@@ -67,7 +67,7 @@ end
 
 
 function deformation_normal_field(rbfd::RBFDesign, IIDX::Int64, am0::AirfoilModel, am1::AirfoilModel, δ::Float64, simcase::Airfoil)
-    @sunpack AoA = simcase
+    (; AoA) = mesh_params(simcase).meshinfo
     @unpack VV0, nΓ = am0.params
 
     # RBF control points live on the 2D airfoil section (see the 2D guard in AirfoilModel)

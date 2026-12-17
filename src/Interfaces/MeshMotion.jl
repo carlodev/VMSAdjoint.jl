@@ -389,7 +389,8 @@ The mesh-motion operator is cached on `am0` after the first call, so a full
 """
 function deform_airfoil_mesh(am0::AirfoilModel, ap0::AirfoilPoints, ap1::AirfoilPoints,
     simcase::Airfoil; χ::Float64=1.0, min_volume_ratio::Float64=0.1)
-    @sunpack D, AoA = simcase
+    D = space_dim(simcase)
+    (; AoA) = mesh_params(simcase).meshinfo
     D == 2 || throw(ArgumentError(
         "Mesh deformation currently builds the surface displacement from 2D airfoil " *
         "sections; 3D needs a spanwise-aware surface parametrization."))

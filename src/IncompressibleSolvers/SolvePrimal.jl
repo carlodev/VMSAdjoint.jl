@@ -128,7 +128,8 @@ end
 #############################################################################
 
 function create_primal_spaces(model, simcase::Airfoil)
-    @sunpack order, D = simcase
+    order = fe_order(simcase)
+    D = space_dim(simcase)
     reffeᵤ = ReferenceFE(lagrangian, VectorValue{D,Float64}, order)
     V = TestFESpace(model, reffeᵤ, conformity=:H1,
         dirichlet_tags=["inlet", "limits", "airfoil"],
@@ -184,7 +185,10 @@ end
 #############################################################################
 
 function solve_inc_primal_steady(am::AirfoilModel, simcase::Airfoil, filename, uh00, ph00, linear_backend::Symbol=:cpu, picard_iters::Union{Nothing,Int}=nothing)
-    @sunpack D, order, u_in, matrix_freq_update = simcase
+    D = space_dim(simcase)
+    order = fe_order(simcase)
+    (; u_in) = physical_params(simcase)
+    (; matrix_freq_update) = solver_params(simcase)
     npicard = isnothing(picard_iters) ? matrix_freq_update : picard_iters
     npicard >= 1 || throw(ArgumentError("picard_iters must be >= 1, got $npicard"))
     @unpack model = am
@@ -270,9 +274,13 @@ end
 #############################################################################
 
 function solve_inc_primal_unsteady(am::AirfoilModel, simcase::Airfoil, filename, uh00, ph00, linear_backend::Symbol=:cpu)
-    @sunpack D, order, t0, tF, θ, dt, u_in, time_window = simcase
-    @sunpack M = simcase # save a .vtu file every M steps
-    @sunpack matrix_freq_update = simcase # rebuild+refactorize the operator every N steps
+    D = space_dim(simcase)
+    order = fe_order(simcase)
+    (; t0, tF, dt, time_window) = time_params(simcase)
+    (; θ) = solver_params(simcase)
+    (; u_in) = physical_params(simcase)
+    (; M) = solver_params(simcase) # save a .vtu file every M steps
+    (; matrix_freq_update) = solver_params(simcase) # rebuild+refactorize the operator every N steps
     @unpack model = am
 
     V, Q = create_primal_spaces(model, simcase)
