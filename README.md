@@ -33,7 +33,8 @@ order = 2 #order of the elements
 Define the parametrization of the airfoil. In this case we are using control points on the top and bottom surface of the airfoil. We define the x-coordinates of them, the y-coordinates are computed when we create the Design.
 
 ```julia
-ap0 = get_airfoil_coordinates(joinpath(@__DIR__, fname))
+# closing_tol = 0 keeps the blunt trailing edge of the file open, as the mesh recipes expect
+ap0 = AirfoilPoints(read_airfoil(fname)...; closing_tol=0)
 
 #40 control points in total, 20 on the suction side, 20 on the pressure side
 control_px = collect(LinRange(0.05,0.95,20))
@@ -55,7 +56,9 @@ physicalp = PhysicalParameters(Re=Re, u_in=uin)
 timep = TimeParameters(dt=0.05, tF=1.0, time_window=(0.8, 1.0)) #the time-window define the time-span for time-averaging
 
 
-meshinfo = AirfoilMesh(AoA= AoA, meshref=1) #increasing meshref, we increse the resolution of the mesh in the domain
+# unstructured triangles with a boundary layer; increasing meshref increases the resolution in the domain
+meshinfo = AirfoilMesh{Unstructured}(elements=:TRI, AoA=AoA,
+    MS=MeshSize(BL_fl=1e-4, BL_tt=0.01, meshref=1.0, H=3.0, Lback=3.0))
 meshp = MeshParameters((1,1), 2, meshinfo)
 exportp = ExportParameters(vtu_interval=1, printinitial=true,printmodel=true,name_tags=["airfoil"], fieldexport=[["uh","ph","friction"]])
 
@@ -75,9 +78,10 @@ function J(CDCL; CLtarget=0.75)
 end  
 ```
 
-Now we define the adjoint solver, where there are many customizable options, see in `src/ParametersAdj/ParametersAdj.jl`
+Now we define the adjoint solver, where there are many customizable options, see `AdjSolver` in `src/ParametersAdj/ParamsCore.jl`.
+VA's own solver settings (linear backend, unsteady adjoint chunk length, Picard loop of the steady primal) are an `AdjointSolverParameters`:
 ```julia
-adj_solver = AdjSolver(δ=0.0001)
+adj_solver = AdjSolver(δ=0.0001, solverp=AdjointSolverParameters(linear_backend=:cpu))
 
 ```
 
@@ -92,10 +96,13 @@ adjoint_airfoil_problem = AdjointProblem( rbfd,airfoil_case,adj_solver, (:unstea
 
 
 ### Adjoint Simulation
-Look at the example: EX_M.jl
+Look at the example `examples/EX_Sensitivity_MeshTypes_Robustness.jl`, and at
+`test/steady_workflow.jl`, the steady workflow written as an example.
 
 ### Finite Difference
-Look at the example: EX_FD.jl
+Look at the example `examples/FD_tri.jl`.
+
+Older examples are in `examples/legacy/`; they use APIs that no longer exist.
 
 
 
