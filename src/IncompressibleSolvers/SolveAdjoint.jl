@@ -4,13 +4,15 @@
 
 """
     solve_inc_adj(am, simcase, d_bc, [filename,] timed::Symbol, uh, ph;
-                  linear_backend=:cpu, adj_transient_steps=10, history=nothing)
+                  solverp=AdjointSolverParameters(), history=nothing)
 
 Solve the adjoint problem, `timed ∈ (:steady, :unsteady)`, on the mesh of `am`
 (its [`AdjFEProblem`](@ref)), with airfoil Dirichlet value `d_bc = -dJ/d[CD,CL]`
 and primal solution `(uh, ph)`.
 When `filename` is omitted it defaults to `"inc-adj-<timed>"`.
-`linear_backend ∈ (:cpu, :petsc, :block)` selects the linear solver (see [`linear_solver`](@ref)).
+`solverp` ([`AdjointSolverParameters`](@ref)) sets the linear solver, and for
+`:unsteady` the chunk length `matrix_freq_update` and the start-up steps
+`transient_steps` discarded from the averaging (see [`solve_inc_adj_unsteady`](@ref)).
 
 Returns a named tuple whose first two entries are the adjoint velocity and
 pressure, so `ϕu, ϕp = solve_inc_adj(...)` works for both:
@@ -20,22 +22,20 @@ pressure, so `ϕu, ϕp = solve_inc_adj(...)` works for both:
   the gradient needs (`compute_sensitivity(...; wall_shear_corr)`).
 
 `:unsteady` needs `history`, the primal history that `solve_inc_primal(:unsteady)`
-returns. `adj_transient_steps` is how many time steps of adjoint start-up
-transient are discarded from the averaging (see [`solve_inc_adj_unsteady`](@ref));
-the steady solver ignores it and `history`.
+returns; the steady solver ignores it.
 """
-function solve_inc_adj(am::AirfoilModel, simcase::Airfoil, d_bc::Vector{Float64}, timed::Symbol, uh, ph; linear_backend::Symbol=:cpu, adj_transient_steps::Int=10, history=nothing)
-    solve_inc_adj(am, simcase, d_bc, "inc-adj-$timed", timed, uh, ph; linear_backend=linear_backend, adj_transient_steps=adj_transient_steps, history=history)
+function solve_inc_adj(am::AirfoilModel, simcase::Airfoil, d_bc::Vector{Float64}, timed::Symbol, uh, ph; solverp::AdjointSolverParameters=AdjointSolverParameters(), history=nothing)
+    solve_inc_adj(am, simcase, d_bc, "inc-adj-$timed", timed, uh, ph; solverp=solverp, history=history)
 end
 
-function solve_inc_adj(am::AirfoilModel, simcase::Airfoil, d_bc::Vector{Float64}, filename::String, timed::Symbol, uh, ph; linear_backend::Symbol=:cpu, adj_transient_steps::Int=10, history=nothing)
+function solve_inc_adj(am::AirfoilModel, simcase::Airfoil, d_bc::Vector{Float64}, filename::String, timed::Symbol, uh, ph; solverp::AdjointSolverParameters=AdjointSolverParameters(), history=nothing)
     if timed === :steady
-        solve_inc_adj_steady(am.problem, simcase, d_bc, filename, uh, ph, linear_backend)
+        solve_inc_adj_steady(am.problem, simcase, d_bc, filename, uh, ph, solverp.linear_backend)
     elseif timed === :unsteady
         isnothing(history) && throw(ArgumentError(
             "the unsteady adjoint needs the primal history: pass `history`, as returned " *
             "by solve_inc_primal(am, simcase, :unsteady)"))
-        solve_inc_adj_unsteady(am.problem, simcase, d_bc, filename, uh, ph, history, linear_backend, adj_transient_steps)
+        solve_inc_adj_unsteady(am.problem, simcase, d_bc, filename, uh, ph, history, solverp)
     else
         throw(ArgumentError("timed must be :steady or :unsteady, got :$timed"))
     end
@@ -84,12 +84,12 @@ end
 #############################################################################
 
 """
-    solve_inc_adj_unsteady(prob, simcase, d_boundary, filename, uh, ph, history,
-                           linear_backend=:cpu, adj_transient_steps=10)
+    solve_inc_adj_unsteady(prob, simcase, d_boundary, filename, uh, ph, history, solverp)
 
 Unsteady adjoint solve. The adjoint marches BACKWARD in physical time, so its
 start-up transient sits at the *end* of the physical record, in
-`t ∈ (tF - adj_transient_steps·dt, tF]`. Those steps are excluded both from the
+`t ∈ (tF - adj_transient_steps·dt, tF]`, with `adj_transient_steps =
+solverp.transient_steps`. Those steps are excluded both from the
 time-average of the adjoint fields and from the wall-shear correlation, so that
 the two are averaged over the same physical window.
 
@@ -101,17 +101,17 @@ windowed rather than converged.
 
 The operator is linearized, chunk by chunk, about primal snapshots of
 `history.UH`, copied into a field of its own: `uh`, the primal mean, is not
-modified.
+modified. It is rebuilt every `solverp.matrix_freq_update` steps, the adjoint's
+own chunk length; θ is the primal's (`SolverParameters`).
 """
-function solve_inc_adj_unsteady(prob::AdjFEProblem, simcase::Airfoil, d_boundary::Vector{Float64}, filename, uh, ph, history, linear_backend::Symbol=:cpu, adj_transient_steps::Int=10)
-    adj_transient_steps >= 0 || throw(ArgumentError(
-        "adj_transient_steps must be non-negative, got $adj_transient_steps"))
+function solve_inc_adj_unsteady(prob::AdjFEProblem, simcase::Airfoil, d_boundary::Vector{Float64}, filename, uh, ph, history, solverp::AdjointSolverParameters)
+    (; linear_backend, matrix_freq_update) = solverp
+    adj_transient_steps = solverp.transient_steps
     D = space_dim(simcase)
     (; order, Ω, dΩ) = prob
     (; t0, tF, dt, time_window) = time_params(simcase)
     (; θ) = solver_params(simcase)
     (; vtu_interval) = export_params(simcase) # a .vtu every vtu_interval steps; 0: only the initial one
-    (; matrix_freq_update) = solver_params(simcase) # rebuild+refactorize the operator every N steps
     (; UH) = history
 
     V_adj, Q_adj = prob.V, prob.Q

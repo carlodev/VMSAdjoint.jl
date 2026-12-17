@@ -111,7 +111,7 @@ function f_and_∇f(w::Vector{Float64}, grad::Vector{Float64}, cache::SharedCach
     #DOF layout allows it (see set_free_values!)
     filename = "sol_$(iter)"
     primal = solve_inc_primal(am, vbcase, filename, timesol[1];
-        uh0=uh, ph0=ph, linear_backend=solver.linear_backend)
+        uh0=uh, ph0=ph, solverp=solver.solverp)
     (; uh, ph) = primal
 
     #### extract results from primal solution: Cp (and Cf)
@@ -128,8 +128,7 @@ function f_and_∇f(w::Vector{Float64}, grad::Vector{Float64}, cache::SharedCach
     # the unsteady adjoint needs the primal history, and returns the wall-shear
     # correlation the gradient uses instead of the product of uh and uhadj
     adjoint = solve_inc_adj(am, vbcase, adj_bc, "inc-adj-"*string( timesol[2]) *"-$iter", timesol[2], uh, ph;
-        linear_backend=solver.linear_backend, adj_transient_steps=solver.adj_transient_steps,
-        history=get(primal, :history, nothing))
+        solverp=solver.solverp, history=get(primal, :history, nothing))
     uhadj, phadj = adjoint.ϕu, adjoint.ϕp
 
     δ = solver.δ #0.0001

@@ -76,7 +76,7 @@ am    = AirfoilModel(model, airfoil_case)
 
 
 
-adj_solver = AdjSolver(δ=δ,linear_backend=:cpu)
+adj_solver = AdjSolver(δ=δ, solverp=AdjointSolverParameters(linear_backend=:cpu))
 adjoint_airfoil_problem = AdjointProblem( rbfd,airfoil_case,adj_solver,(:unsteady, :steady), J)
 
 

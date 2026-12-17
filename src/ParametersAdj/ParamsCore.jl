@@ -162,16 +162,86 @@ end
 
 
 """
+    PicardParameters(; maxiter=200, tol=1e-6, stall_window=5, stall_ratio=0.5)
+
+Settings of the Picard loop of VA's steady primal, the small verification case
+for gradients (its matrix is rebuilt around the last iterate every sweep).
+
+- `maxiter`: a generous cap on the sweeps, not the expected count; the loop
+  normally ends at the tolerance.
+- `tol`: the loop has converged when `max(rel Δu, rel Δp) ≤ tol`.
+- `stall_window`, `stall_ratio`: the loop has stalled when the best
+  `max(rel Δu, rel Δp)` of the last `stall_window` sweeps is not below
+  `stall_ratio` times the best of the sweeps before them. A converging case
+  falls well inside that (the coarse 4 + 4 case shrinks by about ×0.46 per
+  sweep, ×0.02 over 5); a stall suggests the steady state is unstable at this
+  operating point, and more sweeps will not reach it.
+"""
+Base.@kwdef struct PicardParameters
+    maxiter::Int = 200
+    tol::Float64 = 1e-6
+    stall_window::Int = 5
+    stall_ratio::Float64 = 0.5
+    function PicardParameters(maxiter, tol, stall_window, stall_ratio)
+        maxiter >= 1 || throw(ArgumentError("maxiter must be >= 1, got $maxiter"))
+        tol > 0 || throw(ArgumentError("tol must be positive, got $tol"))
+        stall_window >= 1 || throw(ArgumentError("stall_window must be >= 1, got $stall_window"))
+        0 < stall_ratio < 1 || throw(ArgumentError("stall_ratio must be in (0, 1), got $stall_ratio"))
+        new(maxiter, tol, stall_window, stall_ratio)
+    end
+end
+
+"""
+    AdjointSolverParameters(; linear_backend=:cpu, petsc_options=..., matrix_freq_update=4,
+                              transient_steps=10, picard=PicardParameters())
+
+VA's own solver settings: those of the adjoint, and of VA's primal solvers
+while they remain (the steady one stays as a verification case). SVMS's
+`SolverParameters` goes to the primal only: VA used to read its fields with
+other meanings (`M` as an output interval, `matrix_freq_update` as the Picard
+count, `petsc_options` for the coupled system).
+
+- `linear_backend` selects how VA's linear systems are solved:
+  - `:cpu`   UMFPACK LU (default)
+  - `:petsc` PETSc KSP with the options prefix `adj_`, configured by
+             `petsc_options`; the run must be wrapped in `with_petsc(solverp) do ... end`
+  - `:block` GridapSolvers FGMRES with a block velocity/pressure preconditioner
+- `petsc_options`: the PETSc options of the `:petsc` backend, every one with
+  the `adj_` prefix.
+- `matrix_freq_update`: the unsteady adjoint's chunk length: its operator is
+  rebuilt and refactorized every `matrix_freq_update` steps.
+- `transient_steps`: how many time steps of adjoint start-up transient the
+  unsteady adjoint discards from its averaging (see
+  [`IncompressibleSolvers.solve_inc_adj_unsteady`](@ref)). A convergence
+  parameter, not a physical constant: sweep it, together with the primal
+  averaging window, before trusting an unsteady gradient.
+- `picard`: the [`PicardParameters`](@ref) of the steady primal.
+
+The time-integration parameter θ is not here: the adjoint reads it from SVMS's
+`SolverParameters`, so it cannot drift from the primal's.
+"""
+Base.@kwdef struct AdjointSolverParameters
+    linear_backend::Symbol = :cpu
+    petsc_options::String = "-adj_ksp_type preonly -adj_pc_type lu"
+    matrix_freq_update::Int = 4
+    transient_steps::Int = 10
+    picard::PicardParameters = PicardParameters()
+    function AdjointSolverParameters(linear_backend, petsc_options, matrix_freq_update, transient_steps, picard)
+        linear_backend in (:cpu, :petsc, :block) ||
+            throw(ArgumentError("linear_backend must be one of (:cpu, :petsc, :block), got :$linear_backend"))
+        matrix_freq_update >= 1 || throw(ArgumentError("matrix_freq_update must be >= 1, got $matrix_freq_update"))
+        transient_steps >= 0 || throw(ArgumentError("transient_steps must be non-negative, got $transient_steps"))
+        new(linear_backend, petsc_options, matrix_freq_update, transient_steps, picard)
+    end
+end
+
+"""
     AdjSolver
 
-Options of the adjoint optimization loop.
-
-`linear_backend` selects how the linear systems of the primal/adjoint solvers
-are solved:
-- `:cpu`   UMFPACK LU (default)
-- `:petsc` PETSc KSP driven by `SolverParameters.petsc_options`; the whole run
-           must be wrapped in `with_petsc(simcase) do ... end`
-- `:block` GridapSolvers FGMRES with a block velocity/pressure preconditioner
+Options of the adjoint optimization loop: the design perturbation `δ`, the
+bounds, the thickness penalty, the regularization, the NLopt algorithm and the
+mesh motion. The solver settings are `solverp`, an
+[`AdjointSolverParameters`](@ref).
 
 `mesh_motion` selects how the perturbed geometries of the sensitivity loop are
 obtained:
@@ -183,12 +253,6 @@ obtained:
 `mesh_stiffening` is the exponent χ of the cell-wise mesh stiffness
 `(V_max/V_cell)^χ` used by the deformation; raise it if boundary-layer cells
 distort, lower it towards 0 for a plain harmonic extension.
-
-`adj_transient_steps` is how many time steps of adjoint start-up transient the
-unsteady adjoint discards from its averaging (see
-[`IncompressibleSolvers.solve_inc_adj_unsteady`](@ref)). It is a convergence
-parameter, not a physical constant: sweep it, together with the primal
-averaging window, before trusting an unsteady gradient.
 """
 @with_kw struct AdjSolver
     δ::Float64=0.0001 #Perturbation of the design parameters for finite differences
@@ -196,13 +260,10 @@ averaging window, before trusting an unsteady gradient.
     thick_penalty::ThickPenalty=ThickPenalty()
     regularization::Regularization=Regularization()
     opt_alg::Symbol = :LD_LBFGS
-    linear_backend::Symbol = :cpu
     mesh_motion::Bool = true
     mesh_stiffening::Float64 = 1.0
-    adj_transient_steps::Int = 10
-    @assert linear_backend in (:cpu, :petsc, :block) "linear_backend must be one of (:cpu, :petsc, :block)"
+    solverp::AdjointSolverParameters = AdjointSolverParameters()
     @assert mesh_stiffening >= 0.0 "mesh_stiffening (χ) must be non-negative"
-    @assert adj_transient_steps >= 0 "adj_transient_steps must be non-negative"
 end
 
 @with_kw struct MeshSize

@@ -22,6 +22,8 @@ export DesignBounds
 export ThickPenalty
 export Regularization
 export AdjSolver
+export AdjointSolverParameters
+export PicardParameters
 export AdjointProblem
 export AdjSolution
 export MeshStructure

@@ -87,39 +87,37 @@ end
 #############################################################################
 
 """
-    solve_inc_primal(am, simcase, [filename,] timed::Symbol; uh0=nothing, ph0=nothing, linear_backend=:cpu, picard_iters=nothing)
+    solve_inc_primal(am, simcase, [filename,] timed::Symbol; uh0=nothing, ph0=nothing,
+                     solverp=AdjointSolverParameters())
 
 Solve the primal incompressible flow problem, `timed ∈ (:steady, :unsteady)`, on
 the mesh of `am` (its [`AdjFEProblem`](@ref)).
 When `filename` is omitted it defaults to `"inc-primal-<timed>"`.
-`linear_backend ∈ (:cpu, :petsc, :block)` selects the linear solver (see [`linear_solver`](@ref)).
+`solverp.linear_backend` selects the linear solver (see [`linear_solver`](@ref)).
+
+`:steady` is a Picard loop, configured by `solverp.picard`
+([`PicardParameters`](@ref)): it ends at the tolerance, when the residual
+stalls, or at the cap. `:unsteady` rebuilds its operator every
+`SolverParameters.matrix_freq_update` steps of the case, the primal's setting.
 
 Returns a named tuple whose first two entries are the velocity and pressure,
 so `uh, ph = solve_inc_primal(...)` works for both:
-- `:steady`: `(; uh, ph, picard)`, with `picard` the last Picard increments
-  `(; rel_du, rel_dp, tol)`;
+- `:steady`: `(; uh, ph, picard)`, with `picard` how the loop ended:
+  `(; status, iterations, rel_du, rel_dp, residuals)`, `status ∈ (:converged,
+  :stalled, :maxiter)` and `residuals` the `max(rel Δu, rel Δp)` of every sweep;
 - `:unsteady`: `(; uh, ph, history)`, with `uh, ph` the time averages over
   `time_window` and `history = (; UH, PH)` the free values of every step, which
   the unsteady adjoint needs (`solve_inc_adj(...; history)`).
-
-`picard_iters` overrides how many Picard sweeps the STEADY solver takes. It
-exists because the two solvers want opposite things from
-`SolverParameters.matrix_freq_update`, which used to drive both: the transient
-solver wants it SMALL (a stale linearization is refreshed often), the steady
-solver wants it LARGE (that is its iteration count). Any run that needs a
-converged steady state *and* a cheap transient — E4's steady/steady leg does —
-must set the two independently. `nothing` keeps the historical behaviour of
-taking the count from `matrix_freq_update`; ignored when `timed = :unsteady`.
 """
-function solve_inc_primal(am::AirfoilModel, simcase::Airfoil, timed::Symbol; uh0=nothing, ph0=nothing, linear_backend::Symbol=:cpu, picard_iters::Union{Nothing,Int}=nothing)
-    solve_inc_primal(am, simcase, "inc-primal-$timed", timed; uh0=uh0, ph0=ph0, linear_backend=linear_backend, picard_iters=picard_iters)
+function solve_inc_primal(am::AirfoilModel, simcase::Airfoil, timed::Symbol; uh0=nothing, ph0=nothing, solverp::AdjointSolverParameters=AdjointSolverParameters())
+    solve_inc_primal(am, simcase, "inc-primal-$timed", timed; uh0=uh0, ph0=ph0, solverp=solverp)
 end
 
-function solve_inc_primal(am::AirfoilModel, simcase::Airfoil, filename::String, timed::Symbol; uh0=nothing, ph0=nothing, linear_backend::Symbol=:cpu, picard_iters::Union{Nothing,Int}=nothing)
+function solve_inc_primal(am::AirfoilModel, simcase::Airfoil, filename::String, timed::Symbol; uh0=nothing, ph0=nothing, solverp::AdjointSolverParameters=AdjointSolverParameters())
     if timed === :steady
-        solve_inc_primal_steady(am.problem, simcase, filename, uh0, ph0, linear_backend, picard_iters)
+        solve_inc_primal_steady(am.problem, simcase, filename, uh0, ph0, solverp)
     elseif timed === :unsteady
-        solve_inc_primal_unsteady(am.problem, simcase, filename, uh0, ph0, linear_backend)
+        solve_inc_primal_unsteady(am.problem, simcase, filename, uh0, ph0, solverp.linear_backend)
     else
         throw(ArgumentError("timed must be :steady or :unsteady, got :$timed"))
     end
@@ -157,13 +155,42 @@ velocity_pressure_space(Vu, Qp, backend::Symbol) =
 # Steady solver
 #############################################################################
 
-function solve_inc_primal_steady(prob::AdjFEProblem, simcase::Airfoil, filename, uh00, ph00, linear_backend::Symbol=:cpu, picard_iters::Union{Nothing,Int}=nothing)
+"""
+    picard_stalled(residuals, picard::PicardParameters)
+
+Whether the Picard residuals (`max(rel Δu, rel Δp)` per sweep) have stalled: the
+best of the last `picard.stall_window` sweeps is not below `picard.stall_ratio`
+times the best of the sweeps before them. False until there are more sweeps than
+the window.
+"""
+function picard_stalled(residuals::AbstractVector{<:Real}, picard::PicardParameters)
+    n, k = length(residuals), picard.stall_window
+    n > k || return false
+    return minimum(@view residuals[n-k+1:n]) >= picard.stall_ratio * minimum(@view residuals[1:n-k])
+end
+
+"Log how the Picard loop of the steady primal ended."
+function log_picard(report, picard::PicardParameters)
+    (; status, iterations, rel_du, rel_dp) = report
+    if status === :converged
+        @info "Steady primal converged in $iterations Picard sweeps: rel Δu = $rel_du, rel Δp = $rel_dp (tol $(picard.tol))"
+    elseif status === :stalled
+        @warn "Steady primal: the Picard residual stalled after $iterations sweeps " *
+              "(rel Δu = $rel_du, rel Δp = $rel_dp, tol $(picard.tol)): the best of the last " *
+              "$(picard.stall_window) sweeps is not below $(picard.stall_ratio) times the best before. " *
+              "The steady state is likely unstable at this operating point, and more sweeps will not reach it."
+    else
+        @warn "Steady primal did not reach the Picard tolerance $(picard.tol) in $iterations sweeps " *
+              "(rel Δu = $rel_du, rel Δp = $rel_dp). Raise `PicardParameters(maxiter=...)` if this " *
+              "run feeds a gradient comparison."
+    end
+end
+
+function solve_inc_primal_steady(prob::AdjFEProblem, simcase::Airfoil, filename, uh00, ph00, solverp::AdjointSolverParameters)
     D = space_dim(simcase)
     (; order, Ω, dΩ) = prob
     (; u_in) = physical_params(simcase)
-    (; matrix_freq_update) = solver_params(simcase)
-    npicard = isnothing(picard_iters) ? matrix_freq_update : picard_iters
-    npicard >= 1 || throw(ArgumentError("picard_iters must be >= 1, got $npicard"))
+    (; linear_backend, picard) = solverp
 
     V, Q = create_primal_spaces(prob.model, simcase)
 
@@ -186,37 +213,38 @@ function solve_inc_primal_steady(prob::AdjFEProblem, simcase::Airfoil, filename,
     set_free_values!(uh, uh00, "uh (steady init)")
     set_free_values!(ph, ph00, "ph (steady init)")
 
-    # Picard iterations: the VMS operator is re-assembled around the last iterate.
-    # `npicard` is a fixed iteration count, not a convergence tolerance, so the
-    # relative increment is logged every sweep to make silent under-convergence
-    # visible instead of assuming N iterations was enough. The loop stops early
-    # once the tolerance is met — with `picard_iters` set generously that is the
-    # normal exit, and the sweeps after convergence would be pure waste.
-    picard_tol = 1e-6
+    # Picard iterations: the VMS operator is re-assembled around the last
+    # iterate. The loop ends at the tolerance (the normal exit), when the
+    # residual stalls, or at the cap `picard.maxiter`; the relative increments
+    # are logged every sweep.
     rel_du, rel_dp = Inf, Inf
-    for i in 1:npicard
+    residuals = Float64[]
+    status = :maxiter
+    for i in 1:picard.maxiter
         uh_prev, ph_prev = uh, ph
         @time uh, ph = solve_steady_primal(uh, ph, X, Y, simcase, prob, solver)
 
         rel_du = norm(get_free_dof_values(uh) .- get_free_dof_values(uh_prev)) / norm(get_free_dof_values(uh))
         rel_dp = norm(get_free_dof_values(ph) .- get_free_dof_values(ph_prev)) / norm(get_free_dof_values(ph))
-        @info "Steady primal, Picard iteration $i/$npicard: rel Δu = $rel_du, rel Δp = $rel_dp"
+        push!(residuals, max(rel_du, rel_dp))
+        @info "Steady primal, Picard iteration $i/$(picard.maxiter): rel Δu = $rel_du, rel Δp = $rel_dp"
 
-        max(rel_du, rel_dp) <= picard_tol && break
+        if residuals[end] <= picard.tol
+            status = :converged
+            break
+        elseif picard_stalled(residuals, picard)
+            status = :stalled
+            break
+        end
     end
+    report = (; status, iterations=length(residuals), rel_du, rel_dp, residuals)
+    log_picard(report, picard)
 
-    if max(rel_du, rel_dp) > picard_tol
-        @warn "Steady primal did not reach the Picard convergence tolerance ($picard_tol) " *
-              "after $npicard iterations: rel Δu = $rel_du, rel Δp = $rel_dp. " *
-              "Raise `picard_iters` if this run feeds a gradient comparison; if the residual " *
-              "has stalled rather than decayed, the steady state is likely unstable at this " *
-              "operating point and Picard will not reach it however many sweeps it is given."
-    end
     if !isnothing(filename)
         writevtk(Ω, filename; nsubcells=order, cellfields=["uh" => uh, "ph" => ph])
     end
 
-    return (; uh, ph, picard=(; rel_du, rel_dp, tol=picard_tol))
+    return (; uh, ph, picard=report)
 end
 
 function solve_steady_primal(uh, ph, X, Y, simcase, prob::AdjFEProblem, solver)

@@ -9,6 +9,7 @@ using VMSAdjoint.IncompressibleSolvers: ConstantInTime, time_average_fields,
     full_mask, wall_normal_mask, boundary_vector, set_free_values!,
     linear_solver, SolverContext, schur_biform
 using VMSAdjoint.IteratorTools: bounds_w
+using VMSAdjoint.IncompressibleSolvers: picard_stalled
 
 @testset "VMSAdjoint.jl" begin
 
@@ -43,9 +44,11 @@ using VMSAdjoint.IteratorTools: bounds_w
     @testset "linear solver backends" begin
         @test linear_solver(:cpu) isa LUSolver
         @test_throws ArgumentError linear_solver(:gpu)   # the cuDSS backend was removed
-        @test AdjSolver(linear_backend=:petsc).linear_backend === :petsc
-        @test AdjSolver(linear_backend=:block).linear_backend === :block
-        @test_throws Exception AdjSolver(linear_backend=:apu)
+        @test AdjointSolverParameters().linear_backend === :cpu
+        @test AdjointSolverParameters(linear_backend=:petsc).linear_backend === :petsc
+        @test AdjointSolverParameters(linear_backend=:block).linear_backend === :block
+        @test_throws ArgumentError AdjointSolverParameters(linear_backend=:apu)
+        @test AdjSolver(solverp=AdjointSolverParameters(linear_backend=:block)).solverp.linear_backend === :block
 
         # :block needs the pressure spaces; asking for it without them must say so
         @test_throws ErrorException linear_solver(:block)
@@ -66,6 +69,41 @@ using VMSAdjoint.IteratorTools: bounds_w
         # steady drops the Laplacian term entirely (no mass matrix in the operator)
         @test sum(s_steady(p, p)) < sum(s_transient(p, p))
         @test isfinite(sum(s_steady(p, p)))
+    end
+
+    @testset "PETSc backend reads the adj_ options" begin
+        # preonly + LU only if the adj_ prefix is applied; PETSc's default
+        # (GMRES, rtol 1e-5) would not match the LU solution to ≈
+        model = CartesianDiscreteModel((0, 1, 0, 1), (4, 4))
+        V = TestFESpace(model, ReferenceFE(lagrangian, Float64, 1); dirichlet_tags="boundary")
+        U = TrialFESpace(V, 0.0)
+        dΩ = Measure(Triangulation(model), 2)
+        op = AffineFEOperator((u, v) -> ∫(∇(u) ⋅ ∇(v))dΩ, v -> ∫(v)dΩ, U, V)
+        x_lu = copy(get_free_dof_values(solve(LinearFESolver(LUSolver()), op)))
+        with_petsc(AdjointSolverParameters(linear_backend=:petsc)) do
+            x = get_free_dof_values(solve(LinearFESolver(linear_solver(:petsc)), op))
+            @test x ≈ x_lu
+        end
+    end
+
+    @testset "adjoint solver settings" begin
+        sp = AdjointSolverParameters()
+        @test sp.matrix_freq_update == 4 && sp.transient_steps == 10
+        @test all(startswith("-adj_"), filter(startswith("-"), split(sp.petsc_options)))
+        @test_throws ArgumentError AdjointSolverParameters(matrix_freq_update=0)
+        @test_throws ArgumentError AdjointSolverParameters(transient_steps=-1)
+        @test sp.picard.maxiter == 200 && sp.picard.tol == 1e-6
+        @test_throws ArgumentError PicardParameters(maxiter=0)
+        @test_throws ArgumentError PicardParameters(stall_ratio=1.0)
+    end
+
+    @testset "Picard stopping rule" begin
+        p = PicardParameters(stall_window=5, stall_ratio=0.5)
+        converging = [0.46^i for i in 0:9]           # the 4 + 4 case's rate
+        @test !any(picard_stalled(converging[1:n], p) for n in eachindex(converging))
+        @test !picard_stalled(fill(1.0, 5), p)       # not before more sweeps than the window
+        @test picard_stalled([1.0, 0.1, 0.09, 0.11, 0.08, 0.1, 0.095], p)   # best 0.08 ≥ 0.5 · 0.1
+        @test !picard_stalled([1.0, 0.1, 0.09, 0.11, 0.08, 0.1, 0.04], p)   # best 0.04 < 0.5 · 0.1
     end
 
     @testset "mesh motion options" begin

@@ -2,11 +2,12 @@
 # Linear-solver backend selection
 #############################################################################
 #
-# Three backends, selected by `AdjSolver(linear_backend = ...)`:
+# Three backends, selected by `AdjointSolverParameters(linear_backend = ...)`:
 #
 #   :cpu    UMFPACK LU (Gridap `LUSolver`). Direct, serial, robust. Default.
-#   :petsc  PETSc KSP driven by `SolverParameters.petsc_options`. Requires the
-#           whole solve to run inside `with_petsc(...)`.
+#   :petsc  PETSc KSP with the options prefix `adj_`, configured by
+#           `AdjointSolverParameters.petsc_options`. Requires the whole solve
+#           to run inside `with_petsc(solverp) do ... end`.
 #   :block  GridapSolvers FGMRES preconditioned by a block-triangular
 #           velocity/pressure splitting with a Cahouet-Chabard pressure Schur
 #           approximation. Serial today, distributed-ready.
@@ -53,24 +54,30 @@ multifield_style(backend::Symbol) =
 # PETSc
 #############################################################################
 
+"Options prefix of VA's PETSc solvers: their options in `AdjointSolverParameters.petsc_options` start with `-adj_`."
+const PETSC_PREFIX = "adj_"
+
+function adj_kspsetup(ksp)
+    GridapPETSc.@check_error_code GridapPETSc.PETSC.KSPSetOptionsPrefix(ksp[], PETSC_PREFIX)
+    GridapPETSc.@check_error_code GridapPETSc.PETSC.KSPSetFromOptions(ksp[])
+end
+
 """
-    with_petsc(f, simcase::Airfoil)
+    with_petsc(f, solverp::AdjointSolverParameters)
 
-Run `f()` inside a PETSc session configured with
-`simcase.simulationp.solverp.petsc_options`. Mandatory around any solve that
-uses `linear_backend = :petsc`, because `PETScLinearSolver` may only be built
-and used while PETSc is initialized:
+Run `f()` inside a PETSc session configured with `solverp.petsc_options`.
+Mandatory around any solve that uses `linear_backend = :petsc`, because
+`PETScLinearSolver` may only be built and used while PETSc is initialized:
 
-    with_petsc(simcase) do
+    with_petsc(adjp.solver.solverp) do
         solve_adjoint_optimization(adjp)
     end
 
-The option string is the same one `SegregatedVMSSolver` uses, so options tuned
-there transfer unchanged.
+VA's solvers read the options with the prefix `adj_` (`-adj_ksp_type ...`), so
+they do not mix with SVMS's `vel_`/`pres_` options.
 """
-function with_petsc(f::Function, simcase::Airfoil)
-    (; petsc_options) = solver_params(simcase)
-    GridapPETSc.with(args=split(petsc_options)) do
+function with_petsc(f::Function, solverp::AdjointSolverParameters)
+    GridapPETSc.with(args=split(solverp.petsc_options)) do
         f()
     end
 end
@@ -153,14 +160,14 @@ const LINEAR_BACKENDS = (:cpu, :petsc, :block)
 
 Build the Gridap `LinearSolver` of the requested backend:
 - `:cpu`   -> `LUSolver()` (UMFPACK, default)
-- `:petsc` -> `PETScLinearSolver()` (requires an enclosing [`with_petsc`](@ref))
+- `:petsc` -> `PETScLinearSolver` with the options prefix `adj_` (requires an enclosing [`with_petsc`](@ref))
 - `:block` -> [`block_schur_solver`](@ref) (needs a populated `ctx`)
 """
 linear_solver(backend::Symbol) = linear_solver(backend, SolverContext())
 
 function linear_solver(backend::Symbol, ctx::SolverContext)
     backend === :cpu && return LUSolver()
-    backend === :petsc && return GridapPETSc.PETScLinearSolver()
+    backend === :petsc && return GridapPETSc.PETScLinearSolver(adj_kspsetup)
     backend === :block && return block_schur_solver(ctx)
     throw(ArgumentError("linear_backend must be one of $LINEAR_BACKENDS, got :$backend"))
 end

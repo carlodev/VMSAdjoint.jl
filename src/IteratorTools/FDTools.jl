@@ -45,7 +45,7 @@ function finite_difference_analysis(adjoint_airfoil_problem::AdjointProblem; idx
 
    
 
-    uh0,ph0 = solve_inc_primal(am, airfoil_case, filename, tsol; linear_backend=solver.linear_backend)
+    uh0,ph0 = solve_inc_primal(am, airfoil_case, filename, tsol; solverp=solver.solverp)
     fval0, CLCD0 = obj_fun(am, airfoil_case, uh0,ph0,thick_penalty, J)
     fval_fd, CLCD_fd = iterate_fd(shiftv,idxs, adesign, am, airfoil_case,tsol,thick_penalty, J, solver)
 
@@ -111,7 +111,7 @@ function iterate_fd(shift::Vector{Float64}, idxs::Vector{Int64}, adesign::Airfoi
         filename = joinpath(fddir, "FD_$(i)")
 
 
-        uh_tmp,ph_tmp = solve_inc_primal(am_tmp, airfoil_case, filename, tsol; linear_backend=solver.linear_backend)
+        uh_tmp,ph_tmp = solve_inc_primal(am_tmp, airfoil_case, filename, tsol; solverp=solver.solverp)
 
         fval_fd[i], CLCD_fd[i] = obj_fun(am_tmp, airfoil_case, uh_tmp,ph_tmp,thick_penalty, J)
 

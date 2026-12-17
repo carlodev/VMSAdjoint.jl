@@ -61,9 +61,11 @@ cd(mktempdir()) do
 
     # -----------------------------------------------------------------------
     # 2. Steady primal: Picard sweeps until the relative change is below 1e-6
-    #    (18 sweeps here; picard_iters is the cap)
+    #    (18 sweeps here; PicardParameters sets the tolerance and the cap)
     # -----------------------------------------------------------------------
-    uh, ph = solve_inc_primal(am, airfoil_case, :steady; picard_iters=50)
+    primal = solve_inc_primal(am, airfoil_case, :steady)
+    (; uh, ph) = primal
+    @test primal.picard.status === :converged
 
     # -----------------------------------------------------------------------
     # 3. Objective and the adjoint boundary condition

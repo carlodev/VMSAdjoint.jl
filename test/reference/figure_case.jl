@@ -67,7 +67,7 @@ function run_figure_case(mode::Symbol, workdir)
     (; rbfd, physicalp, meshinfo, case) = figure_case(mode)
     cd(workdir) do
         am = AirfoilModel(figure_model(rbfd, meshinfo, physicalp), case)
-        primal = mode === :steady ? solve_inc_primal(am, case, :steady; picard_iters=200) :
+        primal = mode === :steady ? solve_inc_primal(am, case, :steady) :   # Picard to its tolerance
                  solve_inc_primal(am, case, :unsteady)
         (; uh, ph) = primal
         _, (CD, CL) = obj_fun(am, case, uh, ph, ThickPenalty(), first)
