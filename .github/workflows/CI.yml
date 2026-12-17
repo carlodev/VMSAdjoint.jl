@@ -3,6 +3,7 @@ on:
   push:
     branches:
       - main
+      - integration # the four-package integration work (see SIBLING_REF)
     tags: ['*']
   pull_request:
   workflow_dispatch:
