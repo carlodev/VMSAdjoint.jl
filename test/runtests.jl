@@ -41,6 +41,18 @@ using VMSAdjoint.IncompressibleSolvers: picard_stalled
         @test avg_u ≈ fill(1.5, 3)
     end
 
+    @testset "set_free_values!" begin
+        model = CartesianDiscreteModel((0, 1, 0, 1), (2, 2))
+        V = FESpace(model, ReferenceFE(lagrangian, Float64, 1))
+        g = interpolate(x -> x[1], V)
+        f = interpolate(0.0, V)
+        @test set_free_values!(f, g, "f") && get_free_dof_values(f) == get_free_dof_values(g)
+        f = interpolate(0.0, V)   # from the free values alone, as the optimization cache keeps them
+        @test set_free_values!(f, copy(get_free_dof_values(g)), "f") && get_free_dof_values(f) == get_free_dof_values(g)
+        @test !set_free_values!(f, nothing, "f")
+        @test !(@test_logs (:warn,) set_free_values!(f, zeros(3), "f"))   # DOF count changed
+    end
+
     @testset "linear solver backends" begin
         @test linear_solver(:cpu) isa LUSolver
         @test_throws ArgumentError linear_solver(:gpu)   # the cuDSS backend was removed

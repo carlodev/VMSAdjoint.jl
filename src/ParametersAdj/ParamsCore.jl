@@ -297,20 +297,27 @@ end
 # AirfoilMesh(; kwargs...) = AirfoilMesh{Structured}(; kwargs...) #Default Constructor for AirfoilMesh
 
 
-struct AdjointProblem
-    adesign::AirfoilDesign
-    vbcase::VelocityBoundaryCase
+"""
+    AdjointProblem(adesign, vbcase, [solver::AdjSolver,] timesol, J)
+
+The optimization problem: the design, the flow case, the solver options,
+`timesol = (primal, adjoint)` with each `:steady` or `:unsteady`, and the
+objective `J([CD, CL])`.
+"""
+struct AdjointProblem{TD<:AirfoilDesign,TC<:VelocityBoundaryCase,TJ<:Function}
+    adesign::TD
+    vbcase::TC
     solver::AdjSolver
     timesol::Tuple{Symbol,Symbol}
-    J::Function #(objective function)
-    function AdjointProblem(   adesign::AirfoilDesign,vbcase::VelocityBoundaryCase,solver::AdjSolver,timesol::Tuple{Symbol,Symbol},J::Function)
+    J::TJ #(objective function)
+    function AdjointProblem(adesign::TD, vbcase::TC, solver::AdjSolver, timesol::Tuple{Symbol,Symbol}, J::TJ) where {TD<:AirfoilDesign,TC<:VelocityBoundaryCase,TJ<:Function}
         for at in timesol
             if at ∉ (:steady, :unsteady)
                 throw(ArgumentError("Invalid timesol: $timesol. Must be :steady, :unsteady"))
             end
         end
-        
-        new(adesign, vbcase,solver,timesol,J)
+
+        new{TD,TC,TJ}(adesign, vbcase, solver, timesol, J)
     end
 end
 
@@ -322,25 +329,29 @@ end
 """
     AdjSolution
 
-It stores the results of the adjoint iteration.
-fitnessval : value of the fitness function, it should go towards zero as the iterations are increasing
-βv : value of the design parameters (e.g. CST weights) - it has been kept general
-fgrad : ∂J/∂βv derivative of the objective function with respect to the design variable βv
-airfoil_model : we store the arifoil model at this
+The results of one iteration of the optimization:
+- `fitnessval`: value of the objective (with the thickness penalty)
+- `CDCL`: `[CD, CL]`
+- `βv`: the design parameters (e.g. CST weights)
+- `fgrad`: ∂J/∂βv, the gradient of the objective with respect to `βv`
+- `airfoil_model`: the [`AirfoilModel`](@ref) of the design
+- `bc_adj`: the adjoint boundary value on the airfoil, -dJ/d[CD, CL]
+- `pressure_distribution`: Cp on the top and bottom surfaces
+- `uh`, `ph`, `uhadj`, `phadj`: the primal and adjoint fields
 """
-struct AdjSolution
+struct AdjSolution{TA<:AirfoilModel,TU,TP,TUA,TPA}
     iter::Int64
-    fitnessval::Float64 
+    fitnessval::Float64
     CDCL::Vector{Float64}
-    βv::Vector{Float64} 
-    fgrad::Vector{Float64} 
-    airfoil_model::AirfoilModel
-    bc_adj::Vector{Float64} 
+    βv::Vector{Float64}
+    fgrad::Vector{Float64}
+    airfoil_model::TA
+    bc_adj::Vector{Float64}
     pressure_distribution::AirfoilScalar
-    uh
-    ph
-    uhadj
-    phadj
+    uh::TU
+    ph::TP
+    uhadj::TUA
+    phadj::TPA
 end
 
 

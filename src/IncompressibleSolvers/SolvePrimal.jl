@@ -66,16 +66,17 @@ boundary_vector(vals::AbstractVector{<:Real}, D::Int) =
 """
     set_free_values!(fh, fh0, name)
 
-Copy the free values of `fh0` into `fh` when `fh0` is provided and the DOF
-counts match; warn and keep `fh` unchanged on a mismatch (e.g. warm-starting
-across a remeshing that changed the number of DOFs). Returns whether the copy
-happened.
+Copy the free values of `fh0` (an FE function, or its free values) into `fh`
+when `fh0` is provided and the DOF counts match; warn and keep `fh` unchanged on
+a mismatch (e.g. warm-starting across a remeshing that changed the number of
+DOFs). Returns whether the copy happened.
 """
 function set_free_values!(fh, fh0, name::String)
     isnothing(fh0) && return false
-    n, n0 = length(fh.free_values), length(fh0.free_values)
+    v, v0 = get_free_dof_values(fh), fh0 isa AbstractVector ? fh0 : get_free_dof_values(fh0)
+    n, n0 = length(v), length(v0)
     if n == n0
-        fh.free_values .= fh0.free_values
+        v .= v0
         return true
     end
     @warn "Skipping initial values for $name: DOF count changed ($n0 -> $n)"

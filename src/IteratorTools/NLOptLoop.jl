@@ -18,7 +18,7 @@ function solve_adjoint_optimization(adjp::AdjointProblem)
     NLopt.lower_bounds!(opt, lb)
     NLopt.upper_bounds!(opt, ub)
     
-    scache = SharedCache(-1,nothing,nothing, adjp)
+    scache = SharedCache(-1, Float64[], Float64[], adjp)
 
     opt_loop_obj = (x,g) -> f_and_∇f(x,g, scache)
     
@@ -75,16 +75,26 @@ function bounds_w(adesign::AirfoilCSTDesign,  Ndes::Int64, bounds::DesignBounds)
 end
 
 
-mutable struct SharedCache
+"""
+    SharedCache
+
+State carried between the evaluations of the optimization loop: the iteration
+count, the free values of the previous design's primal (`uh0`, `ph0`, empty
+before the first design), which warm-start the next primal when the number of
+DOFs allows it, and the problem.
+"""
+mutable struct SharedCache{TA<:AdjointProblem}
     iter::Int64
-    uh
-    ph
-    adjp::AdjointProblem
+    uh0::Vector{Float64}
+    ph0::Vector{Float64}
+    adjp::TA
 end
 
 function f_and_∇f(w::Vector{Float64}, grad::Vector{Float64}, cache::SharedCache)
 
-    @unpack iter, uh, ph, adjp = cache
+    @unpack iter, adjp = cache
+    uh0 = isempty(cache.uh0) ? nothing : cache.uh0
+    ph0 = isempty(cache.ph0) ? nothing : cache.ph0
     @unpack J, adesign, vbcase, timesol,solver = adjp
     @unpack thick_penalty,regularization = solver
 
@@ -111,7 +121,7 @@ function f_and_∇f(w::Vector{Float64}, grad::Vector{Float64}, cache::SharedCach
     #DOF layout allows it (see set_free_values!)
     filename = "sol_$(iter)"
     primal = solve_inc_primal(am, vbcase, filename, timesol[1];
-        uh0=uh, ph0=ph, solverp=solver.solverp)
+        uh0=uh0, ph0=ph0, solverp=solver.solverp)
     (; uh, ph) = primal
 
     #### extract results from primal solution: Cp (and Cf)
@@ -152,8 +162,8 @@ function f_and_∇f(w::Vector{Float64}, grad::Vector{Float64}, cache::SharedCach
 
     ### update the cache
     cache.iter = iter
-    cache.uh = uh
-    cache.ph = ph
+    cache.uh0 = copy(get_free_dof_values(uh))
+    cache.ph0 = copy(get_free_dof_values(ph))
 
 
 
