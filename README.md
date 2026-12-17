@@ -123,9 +123,10 @@ The package has been developed having in mind the parallelization, which is goin
 
 Unit tests, plus `test/steady_workflow.jl`: the steady workflow on a coarse
 mesh (mesh, primal, adjoint, gradient), written as an example and runnable on
-its own. It checks that each step runs, not the accuracy of the gradient. The
-validation against the reference figure is `test/reference/figure_case.jl`,
-run by hand (see `test/reference/README.md`).
+its own. It checks that each step runs and that the gradient is reasonable
+(of order one, with the signs lift physics gives at the leading and trailing
+edges), not its accuracy. The validation against the reference figure is
+`test/reference/figure_case.jl`, run by hand (see `test/reference/README.md`).
 
 ## Contributing
 It is a collaborative project open to contributions. You can:

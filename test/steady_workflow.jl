@@ -90,7 +90,17 @@ cd(mktempdir()) do
         grad[i], _ = compute_sensitivity(am, am_i, rbfd, i, δ, airfoil_case, thick_penalty,
             uh, uhadj; mesh_velocity=dh)
     end
-    @test all(isfinite, grad)
+    @info "Steady workflow: CD = $(CDCL[1]), CL = $(CDCL[2]), J = $fval\n" *
+          join(("  dJ/dw[$i] ($(i <= 4 ? "upper" : "lower"), x = $(round(control_px[mod1(i, 4)], digits=2))) = $(grad[i])"
+                for i in 1:Ndes), "\n")
 
-    @info "Steady workflow" CD = CDCL[1] CL = CDCL[2] J = fval grad
+    # Reasonable values, not accuracy (the gradient is validated in test/reference/).
+    # J is dominated by its lift term: dJ/dw ≈ 2(CL - 1) dCL/dw with CL ≪ 1.
+    # Raising the surface near the leading edge raises CL (J falls); raising the
+    # lower surface near the trailing edge, a flap turned up, lowers it (J rises).
+    @test all(isfinite, grad)
+    @test 1e-3 < maximum(abs, grad) < 10   # of order one: |dJ/dCL| ≈ 2, |dCL/dw| = O(1)
+    @test grad[1] < 0                      # upper, x = 0.1
+    @test grad[5] < 0                      # lower, x = 0.1
+    @test grad[8] > 0                      # lower, x = 0.9
 end
