@@ -143,7 +143,7 @@ function solve_inc_adj_unsteady(am::AirfoilModel, simcase::Airfoil, d_boundary::
     UH_ADJ = [copy(uh0_adj.free_values)]
     PH_ADJ = [copy(ph0_adj.free_values)]
 
-    res_path = "Results_unsteady_primal"
+    res_path = "Results_unsteady_adj"
     # `filename` may carry a directory
     mkpath(joinpath(res_path, dirname(filename)))
 
