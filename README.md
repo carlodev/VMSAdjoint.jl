@@ -1,4 +1,9 @@
-# VMSAdjoint
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/src/assets/logo-dark.svg">
+    <img alt="VMSAdjoint.jl" src="docs/src/assets/logo.svg" width="640">
+  </picture>
+</p>
 
 [![Build Status](https://github.com/carlodev/VMSAdjoint.jl/actions/workflows/CI.yml/badge.svg?branch=main)](https://github.com/carlodev/VMSAdjoint.jl/actions/workflows/CI.yml?query=branch%3Amain)
 

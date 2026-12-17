@@ -13,6 +13,7 @@ RUNS/
 *.out
 *.pdf
 *.svg
+!/docs/src/assets/*.svg
 /papers
 /examples
 /Claude-Sessions
