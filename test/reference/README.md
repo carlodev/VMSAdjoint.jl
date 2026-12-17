@@ -6,19 +6,25 @@ adjoint gradient matched finite differences. It is run by hand, not by
 `Pkg.test()`, which only checks that the steady workflow runs
 (`test/steady_workflow.jl`, written as an example).
 
-    julia +1.12.6 --startup-file=no --project=. test/reference/figure_case.jl [steady] [unsteady]
+    julia +1.12.6 --startup-file=no --project=. test/reference/figure_case.jl [steady] [unsteady] [--mesh=va|ag]
 
-With no argument it runs both. Each mode writes `figure_<mode>.csv`
+With no mode it runs both. Each mode writes `figure_<mode>.csv`
 (`i, side, x, dCD, dCL`, with CD and CL in the first line) next to the script
-when it finishes; `figure.png` is then drawn from the CSVs that exist, so one
-mode can be rerun alone. On one core the steady mode takes about 8 minutes,
-the unsteady one about an hour.
+when it finishes, or `figure_ag_<mode>.csv` on the AirfoilGmsh mesh;
+`figure.png` is then drawn from the CSVs that exist (the AirfoilGmsh mesh
+dashed), so one mode can be rerun alone. On one core the steady mode takes
+about 8 minutes, the unsteady one about an hour.
 
 Gmsh's unstructured meshes are not deterministic: the same case meshed twice
 gives a few nodes more or less (14315–14321 here), which moves the gradient by
 about 1 % (CD) and 4 % (CL), mostly at the trailing edge. The script therefore
-meshes once, keeps the mesh as `figure_mesh.msh`, and every mode and every later
-run reuses it. Delete the file to remesh.
+meshes once and keeps the mesh, which every mode and every later run reuses:
+
+- `figure_mesh.msh` (`--mesh=va`, the default): the mesh of the validated
+  figure, made by VA's own Gmsh code before AirfoilGmsh replaced it. VA can no
+  longer make it: keep it.
+- `figure_mesh_ag.msh` (`--mesh=ag`): the same mesh made with AirfoilGmsh
+  (below). Delete it to remesh.
 
 ## The case
 
@@ -29,13 +35,57 @@ the figure:
 |---|---|
 | Airfoil | NACA 0012 from `examples/n0012.csv`, read with `closing_tol = 0` (open blunt trailing edge, as the Gmsh recipes expect) |
 | Flow | AoA 2.5°, Re 1000, 2D |
-| Mesh | unstructured triangles with a boundary layer (`BL_fl = 1e-4`, `BL_tt = 0.01`), `meshref = 1`, `H = Lback = 3` |
+| Mesh | unstructured triangles with a boundary layer (`BL_fl = 1e-4`, `BL_tt = 0.01`), `meshref = 1`, `H = Lback = 3`; with AirfoilGmsh, below |
 | Discretization | VMS(2), quadratic elements; `dt = 0.05` in the stabilization |
 | Design | RBF, 20 control points per side at `x ∈ [0.05, 0.95]`, `RBF_CP4` with support 0.15. Parameters 1–20 upper, 21–40 lower; +w moves the surface up |
 | Steady | Picard to rel Δ ≤ 1e-6, steady adjoint |
 | Unsteady | backward Euler, `dt = 0.05`, `t ∈ [0, 19]`, matrix rebuilt every 4 steps, averaged over `t ∈ [10, 13]`; the unsteady adjoint marches back from `t = 19`, and its wall-shear correlation is averaged over the same window (below) |
 | Adjoints | one for CD (boundary value `[-1, 0]`), one for CL (`[0, -1]`) |
 | Gradient | RBF path: `δβ = ±φᵢ`, the vertical displacement of a single RBF bump centred on control point i |
+
+## The AirfoilGmsh mesh
+
+`figure_mesh_options` in `figure_case.jl` makes VA's former mesh with
+AirfoilGmsh (its README, "The meshes of VMSAdjoint"): triangles with a
+boundary layer inside an unstructured far field (`DomainInfo(hybrid = true,
+elements = :tri)`), `C = L = 3` chords, surface spacing 0.005 beyond
+x = 0.07, `HybridSizes(farfield = 0.5, wake = 0.03, wake_length = 2,
+wake_width = 0.3, curv_turn_deg = 5)`. The boundary layer is 0.01 thick,
+growing by 1.12: AirfoilGmsh sets the first cell from the thickness, the
+growth and the node count, and 24 nodes give 9.6e-5 against VA's 1e-4.
+
+It has 29635 cells (15063 nodes in Gridap) against 27896 (14193) in
+`figure_mesh.msh`, 6 % more, and the side groups `airfoil_top`,
+`airfoil_bottom` and `airfoil_base`. The geometry differs at the trailing
+edge: AirfoilGmsh keeps the blunt trailing edge of the points (x = 0.99942,
+base 0.0027 high), where VA's mesh ended at (1, 0).
+
+Steady run of 2026-12-17 (`figure_ag_steady.csv`), against the figure's
+`figure_steady.csv`:
+
+| | AirfoilGmsh mesh | VA mesh | difference |
+|---|---|---|---|
+| CD | 0.120963 | 0.121914 | −0.8 % |
+| CL | 0.134713 | 0.134826 | −0.1 % |
+| CD gradient (L2) | | | 2.3 %; 1.5 % without parameters 20 and 40 |
+| CL gradient (L2) | | | 7.7 %; 2.5 % without parameters 20 and 40 |
+
+Away from the trailing edge the two meshes agree to the noise between two
+meshings of VA's own mesh (1 % and 4 %, above). The largest differences are at
+the trailing-edge parameters 20 and 40 (CL: −0.31 against −0.20, −1.30
+against −1.16), where that noise is largest too and where the geometry of the
+two meshes differs.
+
+Unsteady run of 2026-12-17 (`figure_ag_unsteady.csv`, 1 h), against
+`figure_unsteady.csv`: CD = 0.120988 (−0.8 %), CL = 0.134764 (−0.1 %), the
+shift of the steady run. The gradient differs more than the steady one: 11 %
+(CD) and 7.5 % (CL; 4.6 % without parameters 20 and 40). The unsteady
+gradient has not settled in adjoint time (τ ∈ [6, 9], "Time window of the
+unsteady run"): on the AirfoilGmsh mesh it is 28 % (CD) and 11 % (CL) from its
+steady gradient, against 20 % and 9 % on VA's mesh, so the meshes differ in how
+far the adjoint has relaxed. The ratio of the two meshes' unsteady gradients
+varies smoothly along the chord (CD on the upper side from 0.80 at the leading
+edge to 1.16 near the trailing edge), with no jump where the side groups meet.
 
 ## The RBF parameter changed meaning in AirfoilTools v2
 
