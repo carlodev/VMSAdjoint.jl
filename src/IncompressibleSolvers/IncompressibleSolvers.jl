@@ -22,7 +22,6 @@ using Statistics
 using Parameters
 using LinearAlgebra: norm, lu
 
-using JLD2
 
 export SolverContext
 export linear_solver

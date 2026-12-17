@@ -50,14 +50,28 @@ function finite_difference_analysis(adjoint_airfoil_problem::AdjointProblem; idx
     fval_fd, CLCD_fd = iterate_fd(shiftv,idxs, adesign, am, airfoil_case,tsol,thick_penalty, J, solver)
 
     fval_grad = (fval_fd .- fval0)./shiftv
-    CLCD_grad= map(CLCDi-> CLCDi .- CLCD0, CLCD_fd) ./shiftv
-    
-    sol_fd = Dict(:CLCD_grad=>CLCD_grad, :fval_grad=>fval_grad, :idxs=>idxs)
-    jldsave( joinpath(fddir, "FD_SOL.jld2"); sol_fd)
+    CLCD_grad= map(CLCDi-> CLCDi .- CLCD0, CLCD_fd) ./shiftv   # [dCD, dCL] per parameter
+
+    write_fd_csv(joinpath(fddir, "FD_gradient.csv"), idxs, shiftv, fval_grad, CLCD_grad)
 
 
     return fval_grad, CLCD_grad
 
+end
+
+"""
+    write_fd_csv(file, idxs, shift, fval_grad, CDCL_grad)
+
+One-sided finite-difference gradient, one row per perturbed parameter:
+`i, delta, dJ, dCD, dCL`.
+"""
+function write_fd_csv(file, idxs, shift, fval_grad, CDCL_grad)
+    open(file, "w") do io
+        println(io, "i,delta,dJ,dCD,dCL")
+        for i in idxs
+            println(io, join((i, repr(shift[i]), repr(fval_grad[i]), repr(CDCL_grad[i][1]), repr(CDCL_grad[i][2])), ","))
+        end
+    end
 end
 
 """

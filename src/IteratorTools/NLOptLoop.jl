@@ -142,7 +142,7 @@ function f_and_∇f(w::Vector{Float64}, grad::Vector{Float64}, cache::SharedCach
     adj_sol = AdjSolution(iter, fval, CDCL, w, grad, am, adj_bc, PressureCoefficient, uh, ph, uhadj, phadj  )
 
     mkpath("results")
-    jldsave(joinpath("results","ADJ_SOL$(iter).jld2"); adj_sol)
+    append_history_csv(joinpath("results", "history.csv"), adj_sol)
     @info "Iteration $iter completed"
 
     ### update the cache
@@ -156,6 +156,25 @@ function f_and_∇f(w::Vector{Float64}, grad::Vector{Float64}, cache::SharedCach
 end
 
 
+
+"""
+    append_history_csv(file, sol::AdjSolution)
+
+Append one optimization iteration to `file`, writing the header first if the file
+does not exist: `iter, J, CD, CL`, then the design parameters `w_i` and the
+gradient `dJ_i`.
+"""
+function append_history_csv(file, sol::AdjSolution)
+    N = length(sol.βv)
+    if !isfile(file)
+        open(file, "w") do io
+            println(io, join(["iter", "J", "CD", "CL", ("w_$i" for i in 1:N)..., ("dJ_$i" for i in 1:N)...], ","))
+        end
+    end
+    open(file, "a") do io
+        println(io, join([string(sol.iter); repr.([sol.fitnessval; sol.CDCL; sol.βv; sol.fgrad])], ","))
+    end
+end
 
 function iterate_perturbation(shift::Vector{Float64}, adesign::AirfoilDesign, am::AirfoilModel, airfoil_case::Airfoil, solver::AdjSolver, uh,uhadj )
     Ndes = length(shift)

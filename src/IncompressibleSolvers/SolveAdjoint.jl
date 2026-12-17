@@ -208,8 +208,6 @@ function solve_inc_adj_unsteady(am::AirfoilModel, simcase::Airfoil, d_boundary::
             on_step! = on_step!, refresh! = refresh!, label = "Adjoint")
     end
 
-    jldsave("UnsteadyAdjointFields.jld2"; UH_ADJ, PH_ADJ)
-
     # UH_ADJ is indexed by the adjoint pseudo-time τ ∈ [t0, tF]; physical time is
     # t = tF - (τ - t0). Average over the primal averaging window in physical time,
     # skipping the adjoint start-up transient (physical times in

@@ -361,8 +361,6 @@ function solve_inc_primal_unsteady(am::AirfoilModel, simcase::Airfoil, filename,
     updatekey(am.params, :UH, UH)
     updatekey(am.params, :PH, PH)
 
-    jldsave("UnsteadyPrimalFields.jld2"; am)
-
     avg_UH, avg_PH = time_average_fields(UH, PH, time_window, dt, t0)
     uh0.free_values .= avg_UH
     ph0.free_values .= avg_PH
