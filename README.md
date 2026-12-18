@@ -124,6 +124,64 @@ Look at the example `examples/FD_tri.jl`.
 
 Older examples are in `examples/legacy/`; they use APIs that no longer exist.
 
+## How the gradient is computed
+
+The gradient of the objective with respect to a design parameter $w_i$ is one
+integral over the airfoil, the boundary form of the shape derivative
+(`compute_gradient` in `src/IteratorTools/Sensitivity.jl`):
+
+```math
+\frac{dJ}{dw_i} = \frac{1}{C_\infty} \sum_s \int_{\Gamma_s} \nu\, S\, (V_i \cdot n)\, d\Gamma
+```
+
+- $s$ runs over the sides of the airfoil, the mesh groups `airfoil_top`,
+  `airfoil_bottom` and, on a blunt trailing edge, `airfoil_base`. Each side
+  $\Gamma_s$, its measure and its outward normal $n$ come from
+  SegregatedVMSSolver's `WallForce`.
+- $S$ is the product of the tangential wall shear of the primal velocity and
+  of the adjoint velocity (`tangential_normal_derivative`). An unsteady
+  adjoint averages it over the time window.
+- $C_\infty = \frac{1}{2} c\, u_\infty^2$ is the reference of the force
+  coefficients.
+- $V_i$ is the velocity of the airfoil surface when $w_i$ changes: how far,
+  and in which direction, each surface point moves per unit change of $w_i$.
+
+Only the normal component $V_i \cdot n$ on the airfoil enters. How the mesh
+moves inside the domain does not.
+
+**One surface integral per parameter.** AirfoilTools gives $V_i$ in closed
+form, `surface_velocity(design, i, side)`: the bump $b_i(x)$ for Hicks-Henne,
+$C(x)\,B_i(x)$ for CST, the cardinal function of control point $i$ for RBF.
+`compute_gradient(am, design, case, uh, uhadj)` maps it into the mesh frame on
+each side tag and integrates it: no mesh motion per parameter, and no step
+$\delta$. The mesh moves once per design update, to the new airfoil, for the
+next flow solution: each side tag moves with its own surface, the far field
+stays. The thickness penalty is differentiated with ForwardDiff through the
+design (`penalty_gradient`).
+
+`mesh_motion_gradient` computes the same gradient the way VMSAdjoint did before:
+for each parameter it moves $w_i$ by a small step $\delta$, deforms the mesh
+to the perturbed airfoil, and takes $V_i \cdot n = (d_h \cdot n)/\delta$ from
+the displacement $d_h$, which on the airfoil is the displacement the design
+imposes. On the same mesh the two agree, up to the interpolation of $d_h$ on the
+mesh nodes; it is kept to verify the analytic gradient.
+
+**Direction of the surface velocity.** AirfoilTools' designs move every surface
+point vertically in the design frame: at a fixed chordwise station,
+perpendicular to the chord. The mesh is the airfoil rotated nose up by the
+angle of attack, so in the mesh the move is perpendicular to the chord, not
+along the y axis. It is not along the surface normal either: the gradient
+takes its normal component, $V_i \cdot n = V_y\, n_y$ in the design frame. On a
+NACA 0012, $n_y$ is above 0.96 for $x \ge 0.05$, 0.78 at $x = 0.01$ and 0 at the
+leading edge, so a vertical move near the nose gives little normal velocity.
+No design moves the leading or the trailing edge.
+
+The reference figure of `test/reference/` defines its parameter differently
+(`SingleBumpRBF`): a single RBF bump $\varphi_i$ that moves the surface along
+the mesh y axis, with $V_i \cdot n$ taken as $\pm\varphi_i$ on its side tag,
+the size of the move, not projected on the normal (`test/reference/README.md`,
+"The RBF parameter changed meaning in AirfoilTools v2").
+
 
 
 
