@@ -31,6 +31,7 @@ export design_model
 include("DesignModels.jl")
 
 export compute_sensitivity
+export penalty_gradient
 include("Sensitivity.jl")
 
 export solve_adjoint_optimization

@@ -156,6 +156,18 @@ using VMSAdjoint.IncompressibleSolvers: picard_stalled
         @test thickness_penalty(thin, ThickPenalty(weight=2000.0)) ≈ 2p1
         # the penalty is measured in the design frame: rotating the airfoil changes nothing
         @test thickness_penalty(rotate(thin, deg2rad(10)), ThickPenalty()) ≈ p1 rtol = 1e-8
+
+        # its gradient, by ForwardDiff through the design, against central differences
+        for d in (HicksHenneDesign(thin, 3), CSTDesign(thin, 3),
+                  RBFDesign(RBFGeometry(ControlPoints([0.3, 0.7], [0.3, 0.7]), RBFFunctionLocalSupport(RBF_CP4, 0.25)), thin))
+            g = penalty_gradient(d, ThickPenalty())
+            w, h = design_parameters(d), 1e-7
+            P(v) = thickness_penalty(airfoil_points(with_design_parameters(d, v)), ThickPenalty())
+            gfd = [(P(w .+ h .* (eachindex(w) .== i)) - P(w .- h .* (eachindex(w) .== i))) / 2h for i in eachindex(w)]
+            @test all(!iszero, g)
+            @test g ≈ gfd rtol = 1e-6
+        end
+        @test penalty_gradient(HicksHenneDesign(thin, 3), ThickPenalty(active=false)) == zeros(6)
     end
 
     @testset "mesh pipeline" begin

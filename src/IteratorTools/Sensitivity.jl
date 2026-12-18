@@ -53,6 +53,19 @@ function penalty_derivative(thick_penalty::ThickPenalty, adesign::AirfoilDesign,
 end
 
 """
+    penalty_gradient(d, thick_penalty) -> Vector
+
+The gradient of the thickness penalty of the design `d` with respect to its design parameters, by ForwardDiff through
+AirfoilTools: `with_design_parameters` is pure in `w` and generic in its element type, and so is the penalty
+(`thickness_penalty(ap, tp)`, on the design's points, in the design frame). No mesh, no step.
+"""
+function penalty_gradient(d::AirfoilDesign, thick_penalty::ThickPenalty)
+    w = design_parameters(d)
+    thick_penalty.active || return zeros(length(w))
+    return ForwardDiff.gradient(v -> thickness_penalty(airfoil_points(with_design_parameters(d, v)), thick_penalty), w)
+end
+
+"""
     deformation_normal_field(dh, nΓ, δ)
 
 Normal mesh-deformation velocity `δβ = (∂x/∂β)·n` straight from the
