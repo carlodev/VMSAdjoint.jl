@@ -59,6 +59,7 @@ uses two stored meshes, made once:
 |---|---|---|
 | 2026-12-17 | `figure_ag_steady.csv`, `figure_ag_unsteady.csv` | first runs on the AirfoilGmsh mesh, phase 2 code (commit 338eef5) |
 | 2026-12-17 | `figure_ag_steady.csv` | rerun from the stored mesh, same code. The first steady run had generated the mesh in the same process, and differed from every later run by up to 2.7e-6 (CL; dCL 1.8e-6 in L2). Later runs, read from the stored file, agree bit for bit, in `Pkg.test()` and from the command line. No change at the precision of the tables above |
+| 2026-12-18 | `figure_ag_steady.csv`, `figure_ag_unsteady.csv` | phase 3, the per-side gradient: the figure's δβ = ±φᵢ is given per side tag (`SingleBumpRBF`), no longer by the sign of n_y in the mesh frame, and evaluated at the quadrature points instead of interpolated on P2. Steady: only parameters 1, 2, 21, 22 (≤ 0.66 %) and 39, 40 (dCL of 40: −1.3004 → −1.3317, 2.4 %) move by more than 4e-6; the old mask counted the base as lower. Unsteady: the same parameters, by the same amounts (dCL of 40: −1.1721 → −1.2005), with the primal unchanged. The reference level passes in both modes: 2.41 % / 8.79 % steady, 10.95 % / 8.48 % unsteady (CD / CL). Approved by the owner after checking the pictures (small differences, the same trend as phase 2). Written by copying the run CSVs of the final both-mode run (the same `write_figure_csv` as `--update`), and `figure.png` redrawn. This is the baseline later phases are compared against |
 
 ## The case
 
