@@ -1,31 +1,37 @@
 #############################################################################
-# Mesh deformation (remeshing-free shape perturbation)
+# Mesh deformation (remeshing-free design updates)
 #############################################################################
 #
-# The shape-sensitivity loop needs, for every design parameter, the mesh
-# corresponding to a perturbed geometry, and the optimization a mesh for every
-# design update. Regenerating them with Gmsh costs a full mesh generation each,
-# is serial, and, for unstructured meshes, does not preserve the mesh topology:
-# Gmsh's unstructured meshes are not even deterministic.
+# The optimization needs a mesh for every design update, and the finite
+# differences one for every perturbed design. Regenerating them with Gmsh costs
+# a full mesh generation each, is serial, and, for unstructured meshes, does
+# not preserve the mesh topology: Gmsh's unstructured meshes are not even
+# deterministic.
 #
 # Deforming the baseline mesh instead removes all three problems:
 #
-#   1. no Gmsh call in the inner loop;
-#   2. identical topology by construction, so the DOF-wise mesh velocity
-#      (m1 - m0)/δ is exact rather than an artifact of two independent meshings;
-#   3. the operator of the mesh-motion problem does not depend on the design
-#      perturbation — only its Dirichlet data does — so it is assembled and
-#      factorized ONCE and reused for all `Ndes` perturbations.
+#   1. no Gmsh call in the loop;
+#   2. identical topology by construction, so two meshes differ only by the
+#      displacement of the airfoil, not by two independent meshings;
+#   3. the operator of the mesh-motion problem does not depend on the design,
+#      only its Dirichlet data does, so it is assembled and factorized ONCE
+#      per baseline and reused for every design.
 #
 # The extension is a stiffened harmonic (Laplace) problem
 #
-#     ∇·(μ ∇d) = 0    in Ω,     d = d_surface on Γ_airfoil,   d = 0 on the farfield
+#     ∇·(μ ∇d) = 0  in Ω,   d = d_s on each side s of the airfoil,   d = 0 on the farfield
 #
 # with cell-wise stiffening μ = (V_max/V_cell)^χ, which makes the small
 # boundary-layer cells nearly rigid so the near-wall mesh translates with the
 # surface instead of absorbing all the strain. This is the standard
 # Jacobian-stiffened pseudo-elastic mesh motion, in its cheapest (scalar
-# Laplacian) form.
+# Laplacian) form. The Dirichlet data d_s is given per side tag
+# (`side_displacement`, SurfaceMotion.jl): airfoil_top, airfoil_bottom and
+# airfoil_base move with their own surface, the far field stays.
+#
+# The gradient needs no mesh motion: it reads only the velocity of the surface,
+# which AirfoilTools gives in closed form (`compute_gradient`). The mesh moves
+# once per design update, for the next primal.
 #############################################################################
 
 """
@@ -41,61 +47,29 @@ struct MeshQualityError <: Exception
 end
 Base.showerror(io::IO, e::MeshQualityError) = print(io, "MeshQualityError: ", e.msg)
 
-"""
-    airfoil_surface_displacement(ap0::AirfoilPoints, ap1::AirfoilPoints, AoA)
-
-Displacement field on the airfoil surface taking geometry `ap0` to `ap1`, as a
-callable `x -> VectorValue{2}` in the *mesh* frame.
-
-AirfoilTools' designs move a surface vertically in the design frame (at fixed
-`x`), so the surface displacement is fully described by `Δy(x)` per side, and is
-rotated into the mesh frame by the angle of attack (the mesh is the airfoil
-rotated nose up by `AoA` about the origin, as AirfoilGmsh makes it).
-
-The two geometries need not share a chordwise distribution: `Δy` is formed by
-resampling `ap1` onto the baseline stations of `ap0`, with AirfoilTools'
-`chordwise_interpolant`.
-
-The upper/lower side of a query point is decided by which baseline surface it is
-closer to, not by the sign of `y`: on a cambered airfoil the lower surface can
-sit above `y = 0`. Phase 3 replaces this lookup with Dirichlet data per side tag.
-"""
-function airfoil_surface_displacement(ap0::AirfoilPoints, ap1::AirfoilPoints, AoA::Real)
-    itp = chordwise_interpolant
-
-    yu1, yl1 = itp(ap1.xu, ap1.yu), itp(ap1.xl, ap1.yl)
-    Δyu = itp(ap0.xu, yu1.(ap0.xu) .- ap0.yu)
-    Δyl = itp(ap0.xl, yl1.(ap0.xl) .- ap0.yl)
-    yu0, yl0 = itp(ap0.xu, ap0.yu), itp(ap0.xl, ap0.yl)
-
-    α = deg2rad(Float64(AoA))
-
-    return function (x)
-        xd, yd = rotate((x[1], x[2]), α)                     # mesh frame -> airfoil frame
-        Δy = abs(yd - yu0(xd)) <= abs(yd - yl0(xd)) ? Δyu(xd) : Δyl(xd)
-        dx, dy = rotate((0.0, Float64(Δy)), -α)              # airfoil frame -> mesh frame
-        return VectorValue(dx, dy)
-    end
-end
-
 #############################################################################
 # Mesh-motion operator (assembled and factorized once per baseline mesh)
 #############################################################################
+
+"The far-field groups of an airfoil mesh: the mesh does not move there."
+const FARFIELD_TAGS = ("inlet", "outlet", "limits")
 
 """
     MeshMotionCache
 
 Factorized stiffened-Laplacian mesh-motion operator for one baseline mesh, plus
 the spaces needed to apply it. Built by [`mesh_motion_cache`](@ref) and reused
-for every design perturbation of that mesh — the matrix is independent of the
-perturbation, only the Dirichlet data changes.
+for every design of that mesh: the matrix is independent of the design, only
+the Dirichlet data changes.
 
-- `Vd`       — test space, Dirichlet on airfoil + farfield
-- `VV1`      — unconstrained order-1 vector space; its free DOFs are the mesh
-               nodes, in node order (see [`node_ordered_dofs_check`](@ref))
-- `a`        — the stiffened bilinear form
-- `ns`       — numerical setup (factorization) of the free-free block
-- `n_nodes`  — number of mesh nodes
+- `Vd`          — test space, Dirichlet on the moving tags and the far field
+- `VV1`         — unconstrained order-1 vector space; its free DOFs are the mesh
+                  nodes, in node order (see [`node_ordered_dofs_check`](@ref))
+- `a`           — the stiffened bilinear form
+- `ns`          — numerical setup (factorization) of the free-free block
+- `n_nodes`     — number of mesh nodes
+- `moving_tags` — the tags whose displacement is given (the sides of the
+                  airfoil), in the order of the Dirichlet data
 """
 struct MeshMotionCache{TV,TW,TA,TN}
     Vd::TV
@@ -103,6 +77,7 @@ struct MeshMotionCache{TV,TW,TA,TN}
     a::TA
     ns::TN
     n_nodes::Int
+    moving_tags::Vector{String}
 end
 
 """
@@ -149,17 +124,20 @@ function stiffening_field(Ω, χ::Float64)
 end
 
 """
-    mesh_motion_cache(model, D, χ=1.0; solver=LUSolver())
+    mesh_motion_cache(model, D, χ=1.0; moving_tags=side_tags(model), solver=LUSolver())
 
-Assemble and factorize the mesh-motion operator of `model`. The result is
-independent of any particular design perturbation and is meant to be built once
-per baseline mesh and cached in `am.mesh_motion` (see [`mesh_motion_cache!`](@ref)).
+Assemble and factorize the mesh-motion operator of `model`: the displacement is
+given on `moving_tags` (by default the sides of the airfoil, [`side_tags`](@ref))
+and zero on the far field (`inlet`, `outlet`, `limits`). The result is
+independent of any particular design and is meant to be built once per baseline
+mesh and cached in `am.mesh_motion` (see [`mesh_motion_cache!`](@ref)).
 """
-function mesh_motion_cache(model, D::Int, χ::Float64=1.0; solver=LUSolver())
+function mesh_motion_cache(model, D::Int, χ::Float64=1.0; moving_tags=side_tags(model), solver=LUSolver())
+    moving_tags = String.(collect(moving_tags))
+    tags = [moving_tags; collect(FARFIELD_TAGS)]
     reffe1 = ReferenceFE(lagrangian, VectorValue{D,Float64}, 1)
 
-    Vd = TestFESpace(model, reffe1, conformity=:H1,
-        dirichlet_tags=["airfoil", "inlet", "outlet", "limits"])
+    Vd = TestFESpace(model, reffe1, conformity=:H1, dirichlet_tags=tags)
     VV1 = FESpace(model, reffe1; conformity=:H1)
     n_nodes = node_ordered_dofs_check(model, VV1, D)
 
@@ -168,15 +146,15 @@ function mesh_motion_cache(model, D::Int, χ::Float64=1.0; solver=LUSolver())
     μ = stiffening_field(Ω, χ)
     a(d, w) = ∫(μ * (∇(d) ⊙ ∇(w)))dΩ
 
-    # homogeneous trial space: the Dirichlet lifting is applied per perturbation
-    # in `solve_mesh_displacement`, so this matrix (and its factorization) is
-    # shared by every design parameter
-    zero_disp = VectorValue(zeros(D)...)
-    U0 = TrialFESpace(Vd, [zero_disp, zero_disp, zero_disp, zero_disp])
+    # homogeneous trial space: the Dirichlet lifting is applied per design in
+    # `solve_mesh_displacement`, so this matrix (and its factorization) is shared
+    # by every design
+    zero_disp = VectorValue(ntuple(_ -> 0.0, D))
+    U0 = TrialFESpace(Vd, fill(zero_disp, length(tags)))
     A = assemble_matrix(a, U0, Vd)
     ns = numerical_setup(symbolic_setup(solver, A), A)
 
-    return MeshMotionCache(Vd, VV1, a, ns, n_nodes)
+    return MeshMotionCache(Vd, VV1, a, ns, n_nodes, moving_tags)
 end
 
 """
@@ -192,22 +170,30 @@ function mesh_motion_cache!(am::AirfoilModel, D::Int, χ::Float64=1.0)
     return am.mesh_motion[]::MeshMotionCache
 end
 
-"""
-    solve_mesh_displacement(cache::MeshMotionCache, dispfun, D)
+"The Dirichlet data of the moving tags of `cache`, in their order: a function per tag (a dictionary), or one for all."
+moving_data(cache::MeshMotionCache, data::AbstractDict) = [data[t] for t in cache.moving_tags]
+moving_data(cache::MeshMotionCache, data) = fill(data, length(cache.moving_tags))
 
-Extend the airfoil-surface displacement `dispfun` (a callable `x -> VectorValue`)
-into the volume by solving the cached stiffened-Laplacian problem. Returns the
-displacement as an `FEFunction` on the unconstrained space `cache.VV1`, so it
-carries the Dirichlet values too and can be evaluated anywhere in Ω (including
-on the airfoil boundary, where the sensitivity kernel needs it).
-
-Only the right-hand side is assembled here; the factorization is reused.
 """
-function solve_mesh_displacement(cache::MeshMotionCache, dispfun, D::Int)
+    solve_mesh_displacement(cache::MeshMotionCache, data, D)
+
+Extend the surface displacement into the volume by solving the cached
+stiffened-Laplacian problem. `data` is the displacement of each moving tag of
+`cache` (`cache.moving_tags`), a callable `x -> VectorValue` in the mesh frame:
+a dictionary `tag => f` (one per side of the airfoil, as
+[`deform_airfoil_mesh`](@ref) gives them), or one callable for every moving
+tag. The far field stays.
+
+Returns the displacement as an `FEFunction` on the unconstrained space
+`cache.VV1`, so it carries the Dirichlet values too and can be evaluated
+anywhere in Ω, the airfoil included. Only the right-hand side is assembled
+here; the factorization is reused.
+"""
+function solve_mesh_displacement(cache::MeshMotionCache, data, D::Int)
     @unpack Vd, VV1, a, ns = cache
 
-    zero_disp = VectorValue(zeros(D)...)
-    Ug = TrialFESpace(Vd, [dispfun, zero_disp, zero_disp, zero_disp])
+    zero_disp = VectorValue(ntuple(_ -> 0.0, D))
+    Ug = TrialFESpace(Vd, [moving_data(cache, data); fill(zero_disp, length(FARFIELD_TAGS))])
 
     # dg carries the Dirichlet data with zero free values: A·d_free = -a(dg, ·).
     # Gridap has no unary minus on a DomainContribution, so the lifting is
@@ -346,33 +332,55 @@ end
 #############################################################################
 
 """
+    mesh_displacement(am0, ap1, simcase; from=am0.airfoil, χ=1.0) -> dh
+
+The displacement of the mesh of `am0` that takes its airfoil from `from` to `ap1`
+(`AirfoilPoints`, physical coordinates before the rotation by the angle of attack,
+as `airfoil_points(design)`): each side of the airfoil (its mesh tag) moves with its
+own surface ([`side_displacement`](@ref)), the far field stays, and the
+stiffened-Laplacian extension fills the volume. An `FEFunction` on the order-1
+vector space of the mesh, valid over all of Ω, the airfoil included.
+
+`from` is the airfoil the mesh is of, unless the displacement is wanted between two
+other airfoils on this mesh (the velocity of a design parameter at another design,
+[`IteratorTools.mesh_motion_gradient`](@ref)). The mesh needs the side tags of
+AirfoilGmsh: a mesh with only `airfoil` throws, since sides never come from
+coordinates.
+
+The mesh-motion operator is cached on `am0` after the first call: every
+displacement of this mesh shares one assembly and one factorization.
+"""
+function mesh_displacement(am0::AirfoilModel, ap1::AirfoilPoints, simcase::Airfoil;
+    from::AirfoilPoints=am0.airfoil, χ::Float64=1.0)
+    D = space_dim(simcase)
+    D == 2 || throw(ArgumentError(
+        "the mesh motion is 2D only until phase 7: on a 3D extruded mesh, the periodic copies of a node " *
+        "must move together and the tangling check needs signed volumes. The surface displacement itself " *
+        "(side_displacement) is dimension-generic."))
+
+    cache = mesh_motion_cache!(am0, D, χ)
+    AoA = angle_of_attack(simcase)
+    data = Dict(tag => side_displacement(from, ap1, tag, AoA, D) for tag in cache.moving_tags)
+    return solve_mesh_displacement(cache, data, D)
+end
+
+"""
     deform_airfoil_mesh(am0, ap1, simcase; χ=1.0, min_volume_ratio=0.1) -> (model1, dh)
 
-Deform the mesh of `am0` so that its airfoil boundary follows the change from
-`am0.airfoil` to the airfoil `ap1` (`AirfoilPoints`, physical coordinates before
-the rotation by the angle of attack, as `airfoil_points(design)`). Returns:
+Deform the mesh of `am0` so that its airfoil follows the change from `am0.airfoil`
+to the airfoil `ap1` (`AirfoilPoints`, physical coordinates before the rotation by
+the angle of attack, as `airfoil_points(design)`), with the displacement of each
+side given on its mesh tag ([`mesh_displacement`](@ref)). Returns:
 
 - `model1`: the deformed `DiscreteModel`, topologically identical to the mesh of
   `am0`, with the same tags; `AirfoilModel(ap1, model1, simcase)` is the model of `ap1`;
-- `dh`: the volume displacement field, an `FEFunction` valid over all of Ω
-  (including the airfoil boundary), which the sensitivity kernel consumes
-  directly as the mesh-velocity field.
+- `dh`: the displacement, an `FEFunction` valid over all of Ω.
 
-The mesh-motion operator is cached on `am0` after the first call, so a full
-`Ndes`-parameter sweep pays one assembly and one factorization in total. A
-deformed mesh that fails the quality check throws a [`MeshQualityError`](@ref).
+A deformed mesh that fails the quality check throws a [`MeshQualityError`](@ref).
 """
 function deform_airfoil_mesh(am0::AirfoilModel, ap1::AirfoilPoints, simcase::Airfoil;
     χ::Float64=1.0, min_volume_ratio::Float64=0.1)
-    D = space_dim(simcase)
-    D == 2 || throw(ArgumentError(
-        "Mesh deformation currently builds the surface displacement from 2D airfoil " *
-        "sections; 3D needs a spanwise-aware surface parametrization."))
-
-    cache = mesh_motion_cache!(am0, D, χ)
-    dispfun = airfoil_surface_displacement(am0.airfoil, ap1, angle_of_attack(simcase))
-    dh = solve_mesh_displacement(cache, dispfun, D)
-    model1 = deform_model(am0.problem.model, dh, D; min_volume_ratio=min_volume_ratio)
-
+    dh = mesh_displacement(am0, ap1, simcase; χ)
+    model1 = deform_model(am0.problem.model, dh, space_dim(simcase); min_volume_ratio=min_volume_ratio)
     return model1, dh
 end

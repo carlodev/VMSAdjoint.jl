@@ -133,25 +133,59 @@ end
     @test sum(∫(stiffening_field(Ω, 0.0))dΩ) ≈ 1.0 rtol = 1e-10
 end
 
+"Square model with two side tags (y = 1: airfoil_top, x = 1: airfoil_bottom) and the far field."
+function sided_square(n::Int=8)
+    model = simplexify(CartesianDiscreteModel((0, 1, 0, 1), (n, n)))
+    labels = get_face_labeling(model)
+    # 2D Cartesian entities: 1-4 the corners, 5-8 the edges y = 0, y = 1, x = 0, x = 1
+    add_tag_from_tags!(labels, "airfoil_top", ["tag_6"])
+    add_tag_from_tags!(labels, "airfoil_bottom", ["tag_8"])
+    add_tag_from_tags!(labels, "inlet", ["tag_7"])
+    add_tag_from_tags!(labels, "outlet", ["tag_5"])
+    add_tag_from_tags!(labels, "limits", ["tag_5"])
+    return model
+end
+
+"The displacement of the mesh nodes on the tag `tag` (its vertices), with their coordinates: `(x, d)` pairs."
+function tag_node_displacements(model, dh, tag)
+    disp = reshape(get_free_dof_values(dh), 2, :)
+    X, node = get_node_coordinates(model), Gridap.Geometry.get_vertex_node(model)
+    vs = findall(Gridap.Geometry.get_face_mask(get_face_labeling(model), tag, 0))
+    return [(X[node[v]], VectorValue(disp[1, node[v]], disp[2, node[v]])) for v in vs]
+end
+
+# nonzero inside every edge of the unit square, zero at its corners
+edge_bump(x) = x[1] * (1 - x[1]) + x[2] * (1 - x[2])
+
 @testset "mesh motion solve" begin
+    # one callable for every moving tag (here the one side `airfoil`)
     model = tagged_square(8)
     cache = mesh_motion_cache(model, 2)
-
-    disp(x) = VectorValue(0.03 * sin(pi * x[2]), 0.0)
+    @test cache.moving_tags == ["airfoil"]
+    disp(x) = VectorValue(0.03 * edge_bump(x), 0.0)
     dh = solve_mesh_displacement(cache, disp, 2)
-
-    Γa = BoundaryTriangulation(model; tags="airfoil")
-    Γi = BoundaryTriangulation(model; tags="inlet")
-    dΓa, dΓi = Measure(Γa, 4), Measure(Γi, 4)
-
-    # Dirichlet data is reproduced on the airfoil and homogeneous on the farfield
-    err = dh - CellField(disp, Γa)
-    @test sqrt(abs(sum(∫(err ⋅ err)dΓa))) < 1e-10
-    @test sqrt(abs(sum(∫(dh ⋅ dh)dΓi))) < 1e-10
-
+    on_airfoil = tag_node_displacements(model, dh, "airfoil")
+    @test !isempty(on_airfoil) && all(d ≈ disp(x) for (x, d) in on_airfoil)     # the Dirichlet data
+    @test all(iszero(d) for (_, d) in tag_node_displacements(model, dh, "inlet"))  # the far field stays
     # a harmonic extension cannot exceed its boundary data (maximum principle)
-    vals = reshape(get_free_dof_values(dh), 2, :)
-    @test maximum(abs, vals) <= 0.03 + 1e-10
+    @test maximum(abs, get_free_dof_values(dh)) <= 0.03 * 0.25 + 1e-10
+end
+
+@testset "mesh motion solve, data per side tag" begin
+    model = sided_square(8)
+    cache = mesh_motion_cache(model, 2)
+    @test cache.moving_tags == ["airfoil_top", "airfoil_bottom"]   # the side tags of the model
+    data = Dict("airfoil_top" => x -> VectorValue(0.03 * edge_bump(x), 0.0),
+                "airfoil_bottom" => x -> VectorValue(0.0, -0.02 * edge_bump(x)))
+    dh = solve_mesh_displacement(cache, data, 2)
+    for (tag, f) in data
+        nodes = tag_node_displacements(model, dh, tag)
+        @test !isempty(nodes) && all(d ≈ f(x) for (x, d) in nodes)   # each side moves with its own data
+    end
+    for tag in ("inlet", "outlet")
+        @test all(iszero(d) for (_, d) in tag_node_displacements(model, dh, tag))
+    end
+    @test_throws KeyError solve_mesh_displacement(cache, Dict("airfoil_top" => data["airfoil_top"]), 2)
 end
 
 @testset "deform_model" begin

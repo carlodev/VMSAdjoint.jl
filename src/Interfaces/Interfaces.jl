@@ -39,12 +39,12 @@ export design_velocity
 include("SurfaceMotion.jl")
 
 export MeshQualityError
+export mesh_displacement
 export deform_airfoil_mesh
 export deform_model
 export mesh_motion_cache
 export mesh_motion_cache!
 export solve_mesh_displacement
-export airfoil_surface_displacement
 include("MeshMotion.jl")
 
 include("VMSInterface.jl")
