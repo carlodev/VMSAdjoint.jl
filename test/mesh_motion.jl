@@ -1,15 +1,16 @@
-# Unit tests for the remeshing-free shape-perturbation path.
+# Unit tests for the surface motion per side tag and the mesh motion.
 #
-# These run on a synthetic square domain whose four boundary edges are relabelled
-# with the airfoil-case tag names, so the mesh-motion operator can be exercised
-# without generating an airfoil mesh.
+# The mesh-motion tests run on a synthetic square domain whose boundary edges are
+# relabelled with the airfoil-case tag names, so the mesh-motion operator can be
+# exercised without generating an airfoil mesh (test/meshes.jl deforms one).
 
 using Gridap
 using Gridap.Geometry
 using Gridap.FESpaces
 using AirfoilTools
 using Gridap.Geometry: get_node_coordinates, num_nodes, get_cell_node_ids, get_grid
-using VMSAdjoint.Interfaces: MeshQualityError, airfoil_surface_displacement, mesh_motion_cache,
+using LinearAlgebra: norm
+using VMSAdjoint.Interfaces: MeshQualityError, side_displacement, design_velocity, mesh_motion_cache,
     solve_mesh_displacement, deform_model, cell_signed_areas,
     node_ordered_dofs_check, stiffening_field
 
@@ -26,33 +27,34 @@ function tagged_square(n::Int=6)
     return model
 end
 
-@testset "airfoil_surface_displacement" begin
-    # AirfoilPoints(xu, yu, xl, yl): both sides start at the same LE point, so
-    # the perturbations below leave the LE (x = 0) in place
+@testset "side_displacement" begin
+    # AirfoilPoints(xu, yu, xl, yl): both sides start at the same LE point (0, 0);
+    # the blunt trailing edge runs from (1, 0.1) to (1, -0.1), so the design frame
+    # is the physical frame (unit chord, TE midpoint at (1, 0))
     x = collect(LinRange(0.0, 1.0, 11))
     away = x .> 0
     ap0 = AirfoilPoints(x, 0.1 .* x, x, -0.1 .* x)
-    # upper surface raised by 0.02, lower surface untouched
+    # upper surface raised by 0.02 (its TE point too), lower surface untouched
     ap1 = AirfoilPoints(x, 0.1 .* x .+ 0.02 .* away, x, -0.1 .* x)
 
-    f = airfoil_surface_displacement(ap0, ap1, 0.0)
-    # a point sitting on the upper surface picks up the upper-side Δy
-    @test f(VectorValue(0.5, 0.05))[2] ≈ 0.02
-    @test f(VectorValue(0.5, 0.05))[1] ≈ 0.0
-    # a point on the lower surface is unmoved
-    @test f(VectorValue(0.5, -0.05))[2] ≈ 0.0
+    top = side_displacement(ap0, ap1, "airfoil_top", 0.0, 2)
+    bottom = side_displacement(ap0, ap1, "airfoil_bottom", 0.0, 2)
+    @test top(VectorValue(0.5, 0.05)) ≈ VectorValue(0.0, 0.02)
+    @test bottom(VectorValue(0.5, -0.05)) ≈ VectorValue(0.0, 0.0)
+    # the side is the tag, not the location: the tag airfoil_top moves with the
+    # upper surface wherever the point is (sides never come from coordinates)
+    @test top(VectorValue(0.5, -0.05)) ≈ VectorValue(0.0, 0.02)
+    @test_throws ArgumentError side_displacement(ap0, ap1, "airfoil", 0.0, 2)
 
-    # side selection is by proximity to the baseline surfaces, not by sign(y):
-    # a cambered geometry whose lower surface sits entirely above y = 0
-    ap0c = AirfoilPoints(x, 0.1 .+ 0.1 .* x .+ 0.2 .* away, x, 0.1 .+ 0.1 .* x)
-    ap1c = AirfoilPoints(x, 0.1 .+ 0.1 .* x .+ 0.2 .* away, x, 0.1 .+ 0.1 .* x .- 0.05 .* away)
-    fc = airfoil_surface_displacement(ap0c, ap1c, 0.0)
-    @test fc(VectorValue(0.5, 0.15))[2] ≈ -0.05   # on the lower surface, y > 0
-    @test fc(VectorValue(0.5, 0.35))[2] ≈ 0.0     # on the upper surface
+    # the base follows its two end points: the upper one moved by 0.02
+    base = side_displacement(ap0, ap1, "airfoil_base", 0.0, 2)
+    @test base(VectorValue(1.0, 0.1)) ≈ VectorValue(0.0, 0.02)
+    @test base(VectorValue(1.0, 0.0)) ≈ VectorValue(0.0, 0.01)
+    @test norm(base(VectorValue(1.0, -0.1))) < 1e-15
 
-    # the pure-y design perturbation is rotated into the mesh frame: the mesh
-    # holds the airfoil rotated nose up (clockwise) by the angle of attack
-    frot = airfoil_surface_displacement(ap0, ap1, 90.0)
+    # the move, vertical in the design frame, is rotated into the mesh frame: the
+    # mesh holds the airfoil rotated nose up (clockwise) by the angle of attack
+    frot = side_displacement(ap0, ap1, "airfoil_top", 90.0, 2)
     d = frot(VectorValue(rotate((0.5, 0.05), -π / 2)))
     @test d[1] ≈ 0.02 atol = 1e-12
     @test d[2] ≈ 0.0 atol = 1e-12
@@ -62,12 +64,55 @@ end
     # stations, so a denser point set describing the SAME shape gives no motion
     xd = collect(LinRange(0.0, 1.0, 37))
     ap1_dense = AirfoilPoints(xd, 0.1 .* xd .+ 0.02 .* (xd .> 0), xd, -0.1 .* xd)
-    fd = airfoil_surface_displacement(ap0, ap1_dense, 0.0)
-    @test fd(VectorValue(0.5, 0.05))[2] ≈ 0.02
+    @test side_displacement(ap0, ap1_dense, "airfoil_top", 0.0, 2)(VectorValue(0.5, 0.05))[2] ≈ 0.02
     ap_same_dense = AirfoilPoints(xd, 0.1 .* xd, xd, -0.1 .* xd)
-    fsame = airfoil_surface_displacement(ap0, ap_same_dense, 0.0)
-    @test abs(fsame(VectorValue(0.5, 0.05))[2]) < 1e-12
-    @test abs(fsame(VectorValue(0.3, -0.03))[2]) < 1e-12
+    @test abs(side_displacement(ap0, ap_same_dense, "airfoil_top", 0.0, 2)(VectorValue(0.5, 0.05))[2]) < 1e-12
+    @test abs(side_displacement(ap0, ap_same_dense, "airfoil_bottom", 0.0, 2)(VectorValue(0.3, -0.03))[2]) < 1e-12
+
+    # a 3D point of an extruded mesh: placed by its section, moved in-plane
+    @test side_displacement(ap0, ap1, "airfoil_top", 0.0, 3)(VectorValue(0.5, 0.05, 0.3)) ≈ VectorValue(0.0, 0.02, 0.0)
+
+    # the vertical of the design frame, not of the physical frame: the same
+    # airfoil at twice the size, pitched and moved, moves perpendicular to its
+    # chord, by twice the design-frame Δy
+    β = deg2rad(10)
+    place(ap) = (r = rotate(ap, β); AirfoilPoints(2 .* r.xu .+ 1, 2 .* r.yu, 2 .* r.xl .+ 1, 2 .* r.yl))
+    fp = side_displacement(place(ap0), place(ap1), "airfoil_top", 0.0, 2)
+    p = rotate((0.5, 0.05), β)
+    @test fp(VectorValue(2p[1] + 1, 2p[2])) ≈ VectorValue(rotate((0.0, 0.04), β)...)
+end
+
+@testset "design_velocity" begin
+    x = collect(LinRange(0.0, 1.0, 41))
+    ap0 = AirfoilPoints(x, 0.1 .* sin.(π .* x) .+ 0.01 .* x, x, -0.1 .* sin.(π .* x) .- 0.01 .* x)
+    hh = HicksHenneDesign(ap0, [0.3, 0.6], [0.5]; t=3)
+    xte = first(to_design(design_frame(hh), (ap0.xu[end], ap0.yu[end])))
+
+    # AirfoilTools' surface velocity, vertical, on the parameter's own side
+    v1 = design_velocity(hh, 1, "airfoil_top", 0.0, 2)
+    @test v1(VectorValue(0.3xte, 0.1)) ≈ VectorValue(0.0, 1.0)   # the bump peaks at 1
+    @test v1(VectorValue(0.45, 0.1)) ≈ VectorValue(0.0, surface_velocity(hh, 1, :top)(0.45))
+    @test design_velocity(hh, 1, "airfoil_bottom", 0.0, 2)(VectorValue(0.3, -0.1)) == VectorValue(0.0, 0.0)
+    @test design_velocity(hh, 3, "airfoil_bottom", 0.0, 2)(VectorValue(0.5xte, -0.1)) ≈ VectorValue(0.0, 1.0)
+    @test design_velocity(hh, 1, "airfoil_base", 0.0, 2)(VectorValue(1.0, 0.0)) == VectorValue(0.0, 0.0)
+    @test_throws ArgumentError design_velocity(hh, 1, "airfoil", 0.0, 2)
+
+    # at an angle of attack, perpendicular to the chord in the mesh frame
+    α = 2.5
+    vα = design_velocity(hh, 1, "airfoil_top", α, 2)(VectorValue(rotate((0.3xte, 0.1), -deg2rad(α))...))
+    @test vα ≈ VectorValue(sind(α), cosd(α))
+
+    # exact at the stations of an RBF design: column i of its morph
+    rbfd = RBFDesign(RBFGeometry(ControlPoints([0.3, 0.6], [0.3, 0.6]), RBFFunctionLocalSupport(RBF_CP4, 0.25)), ap0)
+    k = 15   # a station of the upper surface
+    @test design_velocity(rbfd, 2, "airfoil_top", 0.0, 2)(VectorValue(ap0.xu[k], ap0.yu[k]))[2] ≈
+          surface_velocity(rbfd, 2, :top)(first(to_design(design_frame(rbfd), (ap0.xu[k], ap0.yu[k]))))
+
+    # 3D: in-plane, zero z component, independent of z
+    v3 = design_velocity(hh, 1, "airfoil_top", α, 3)
+    p3 = rotate((0.3xte, 0.1), -deg2rad(α))
+    @test v3(VectorValue(p3[1], p3[2], 0.7)) ≈ VectorValue(sind(α), cosd(α), 0.0)
+    @test v3(VectorValue(p3[1], p3[2], 0.0)) == v3(VectorValue(p3[1], p3[2], 0.7))
 end
 
 @testset "node/DOF layout" begin

@@ -33,6 +33,11 @@ export mesh_airfoil
 export read_mesh
 include("Meshes.jl")
 
+export tag_side
+export side_displacement
+export design_velocity
+include("SurfaceMotion.jl")
+
 export MeshQualityError
 export deform_airfoil_mesh
 export deform_model
