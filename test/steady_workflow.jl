@@ -3,6 +3,8 @@
 #
 # The whole workflow on a coarse structured mesh:
 #   mesh → steady primal → objective → steady adjoint → gradient
+# The gradient is one surface integral per parameter (AirfoilTools' surface
+# velocity), checked against the mesh-motion gradient on the same mesh.
 #
 # Run by Pkg.test(), or on its own:
 #   julia +1.12.6 --startup-file=no --project=. test/steady_workflow.jl
@@ -54,8 +56,7 @@ airfoil_case = Airfoil(MeshParameters((1, 1), 2, meshinfo),
 J(CDCL) = 8 * CDCL[1]^2 + (CDCL[2] - 1.0)^2
 
 thick_penalty = ThickPenalty()   # active, and zero on a 12 % thick airfoil
-δ = 1e-4                         # design perturbation
-solver = AdjSolver(δ=δ)          # mesh motion: perturbed airfoils deform the baseline mesh
+solver = AdjSolver(δ=1e-4)       # the step of the mesh-motion gradient, which checks the analytic one
 
 # Meshes and results are written to the working directory: use a temporary one
 cd(mktempdir()) do
@@ -89,16 +90,17 @@ cd(mktempdir()) do
     @test all(isfinite, uhadj.free_values)
 
     # -----------------------------------------------------------------------
-    # 5. Gradient: perturb each design parameter by δ, deform the mesh, and
-    #    integrate the adjoint sensitivity on the airfoil
+    # 5. Gradient: one integral over the sides of the airfoil per design
+    #    parameter, of AirfoilTools' surface velocity: no mesh motion
     # -----------------------------------------------------------------------
     Ndes = length(design_parameters(rbfd))
-    grad = zeros(Ndes)
-    for i in 1:Ndes
-        _, dh = perturbed_airfoil_model(rbfd, i, δ, am, airfoil_case, solver)
-        grad[i], _ = compute_sensitivity(am, rbfd, i, δ, airfoil_case, thick_penalty,
-            uh, uhadj; mesh_velocity=dh)
-    end
+    grad = compute_gradient(am, rbfd, airfoil_case, uh, uhadj)
+    @test penalty_gradient(rbfd, thick_penalty) == zeros(Ndes)   # the penalty is zero on a 12 % airfoil
+
+    # The same gradient through one mesh motion per parameter, (dh·n)/δ: on the
+    # same mesh they agree, up to the P1 interpolation of the velocity on this
+    # coarse surface (30 + 18 nodes; 3 % in L2 on 2026-12-18)
+    @test grad ≈ mesh_motion_gradient(am, rbfd, airfoil_case, solver, uh, uhadj) rtol = 0.06
     @info "Steady workflow: CD = $(CDCL[1]), CL = $(CDCL[2]), J = $fval\n" *
           join(("  dJ/dw[$i] ($(i <= 4 ? "upper" : "lower"), x = $(round(control_px[mod1(i, 4)], digits=2))) = $(grad[i])"
                 for i in 1:Ndes), "\n")
@@ -109,7 +111,8 @@ cd(mktempdir()) do
     # that sign is checked: on a mesh this coarse the adjoint gradient differs
     # from central finite differences by up to a factor of a few, and changes
     # sign on the lower side between meshes of the same resolution (VA's former
-    # structured mesh and this one, 2026-12-17).
+    # structured mesh and this one, 2026-12-17). The parameters are AirfoilTools
+    # v2's (the cardinal function of each control point).
     @test all(isfinite, grad)
     @test 1e-3 < maximum(abs, grad) < 10   # of order one: |dJ/dCL| ≈ 2, |dCL/dw| = O(1)
     @test grad[1] < 0                      # upper, x = 0.1

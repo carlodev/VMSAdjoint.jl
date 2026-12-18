@@ -16,6 +16,15 @@ function compute_airfoil_forces(uh::SingleFieldFEFunction, ph::SingleFieldFEFunc
 end
 
 """
+    force_reference(physicalp or case)
+
+The reference of the force coefficients, `C∞ = ½ c u∞²` (ρ = 1): the dynamic pressure times the chord. The
+coefficients ([`compute_airfoil_coefficients`](@ref)) and the gradient ([`sensitivity_integral`](@ref)) divide by it.
+"""
+force_reference(physicalp::PhysicalParameters) = 0.5 * physicalp.c * physicalp.u_in_mag^2
+force_reference(case::Airfoil) = force_reference(case.simulationp.physicalp)
+
+"""
     compute_airfoil_coefficients(uh, ph, sides, physicalp)
 
 Drag and lift summed over the `sides` of the airfoil (SVMS `WallForce`s, as in
@@ -26,9 +35,9 @@ distributed model only, so the serial models of today use
 [`compute_airfoil_forces`](@ref) on each side's measure and normal.
 """
 function compute_airfoil_coefficients(uh::SingleFieldFEFunction, ph::SingleFieldFEFunction, sides, physicalp::PhysicalParameters)
-    @unpack c, u_in_mag, ν = physicalp
+    @unpack ν = physicalp
 
-    q = 0.5 * c * u_in_mag^2 # dynamic pressure reference C∞ (ρ=1); must match compute_gradient
+    q = force_reference(physicalp)
 
     forces = [compute_airfoil_forces(uh, ph, w.n_Γ, w.dΓ, ν) for w in values(sides)]
     D, L = sum(first, forces), sum(last, forces)

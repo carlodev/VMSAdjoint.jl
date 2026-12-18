@@ -100,10 +100,11 @@ function f_and_∇f(w::Vector{Float64}, grad::Vector{Float64}, cache::SharedCach
         solverp=solver.solverp, history=get(primal, :history, nothing))
     uhadj, phadj = adjoint.ϕu, adjoint.ϕp
 
-    shiftv = perturbation_steps(adesign, solver.δ)   # outward: +δ on the upper surface, -δ on the lower
-
-    Ju,Jt = iterate_perturbation(shiftv,adesign,am, vbcase,solver, uh,uhadj;
+    # one surface integral per parameter, with AirfoilTools' surface velocity of
+    # the design: no mesh motion per parameter (the mesh moved once, above)
+    Ju = compute_gradient(am, adesign, vbcase, uh, uhadj;
         wall_shear_corr=get(adjoint, :wall_shear_corr, nothing))
+    Jt = penalty_gradient(adesign, thick_penalty)
     @info "Adjoint Gradient: $Ju"
     @info "Thickness Penalty Gradient: $Jt"
     grad[:] = Ju+Jt #update the gradients
@@ -146,33 +147,4 @@ function append_history_csv(file, sol::AdjSolution)
     open(file, "a") do io
         println(io, join([string(sol.iter); repr.([sol.fitnessval; sol.CDCL; sol.βv; sol.fgrad])], ","))
     end
-end
-
-"""
-    iterate_perturbation(shift, adesign, am, airfoil_case, solver, uh, uhadj; wall_shear_corr=nothing) -> (Ji, Jthickness)
-
-The gradient of the objective and of the thickness penalty, one design parameter
-at a time: parameter `i` moved by `shift[i]`, the mesh of `am` deformed to it,
-and the deformation `dh` as the mesh velocity of the sensitivity kernel. One
-factorization of the mesh-motion operator serves every parameter.
-"""
-function iterate_perturbation(shift::Vector{Float64}, adesign::AirfoilDesign, am::AirfoilModel, airfoil_case::Airfoil, solver::AdjSolver, uh,uhadj; wall_shear_corr=nothing)
-    Ndes = length(shift)
-    @unpack thick_penalty = solver
-
-    Ji = zeros(Ndes)
-    Jthickness = zeros(Ndes)
-    for (i,ss) in enumerate(shift)
-        @info "Perturbation Domain $i"
-
-        # the mesh velocity of parameter i; the deformed mesh itself is not needed
-        _, dh = deform_airfoil_mesh(am, airfoil_points(perturbed_design(adesign, i, ss)), airfoil_case;
-            χ=solver.mesh_stiffening)
-
-        Ji[i],Jthickness[i] = compute_sensitivity(am, adesign, i, ss, airfoil_case, thick_penalty, uh, uhadj;
-            mesh_velocity=dh, wall_shear_corr=wall_shear_corr)
-
-    end
-
-    return Ji, Jthickness
 end

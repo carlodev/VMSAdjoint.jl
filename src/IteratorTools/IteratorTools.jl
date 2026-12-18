@@ -30,8 +30,12 @@ export perturbed_airfoil_model
 export design_model
 include("DesignModels.jl")
 
+export force_reference
+export SingleBumpRBF
 export compute_sensitivity
+export compute_gradient
 export penalty_gradient
+export mesh_motion_gradient
 include("Sensitivity.jl")
 
 export solve_adjoint_optimization

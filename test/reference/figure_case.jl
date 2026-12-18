@@ -1,8 +1,9 @@
 # The acceptance test of VMSAdjoint (README.md): the CD and CL gradient of a
 # NACA 0012 at AoA 2.5°, Re 1000, for 20 + 20 RBF control points, against the
 # owner's reference figure. Setup of examples/EX_Sensitivity_MeshTypes_Robustness.jl;
-# the gradient uses the RBF path (normal velocity from the vertical RBF
-# displacement), as the figure does.
+# the gradient takes the figure's parameter (SingleBumpRBF: a single RBF bump
+# moving the surface along the mesh y axis, δβ = ±φᵢ), given on its side tag and
+# integrated per side like AirfoilTools' surface velocities (phase 3).
 #
 #   julia +1.12.6 --startup-file=no --project=. test/reference/figure_case.jl [steady] [unsteady] [--mesh=ag|va] [--out=DIR] [--update]
 #
@@ -24,8 +25,10 @@
 #   (README.md, "The AirfoilGmsh mesh"), with the side groups. Baseline
 #   figure_ag_<mode>.csv. Delete the mesh to remesh, then rebaseline.
 # - va: figure_mesh.msh, made by VA's own Gmsh code before AirfoilGmsh, the
-#   mesh of the reference figure. It has the one airfoil group `airfoil`. VA
-#   can no longer make it: do not delete it. Its baseline is the reference.
+#   mesh of the reference figure. It has the one airfoil group `airfoil`, no
+#   sides, so the per-side gradient cannot run on it (phase 3): --mesh=va
+#   stops with an error. VA can no longer make it: do not delete it. Its CSV,
+#   figure_<mode>.csv, is the reference.
 #
 # Each run is written to DIR (default: a new temporary folder) as
 # run_<mesh>_<mode>.csv, never over the stored CSVs; then plot_figure.jl draws
@@ -112,6 +115,9 @@ stored mesh `mesh`. The steady primal runs to its Picard tolerance; the
 unsteady one is averaged over the window.
 """
 function run_figure_case(mode::Symbol, workdir; mesh::Symbol=:ag)
+    mesh === :va && error("figure_mesh.msh has only the group `airfoil`, no side tags: the per-side gradient " *
+                          "(phase 3) cannot run on it, and sides never come from coordinates. Run on the " *
+                          "AirfoilGmsh mesh (--mesh=ag); figure_<mode>.csv stays the reference")
     (; rbfd, case) = figure_case(mode)
     cd(workdir) do
         am = AirfoilModel(rbfd, figure_mesh(mesh, rbfd, case), case)
@@ -124,9 +130,8 @@ function run_figure_case(mode::Symbol, workdir; mesh::Symbol=:ag)
             # correlation replaces the product of uh and the adjoint in the gradient
             adjoint = solve_inc_adj(am, case, bc, mode, uh, ph; history=get(primal, :history, nothing))
             S = get(adjoint, :wall_shear_corr, nothing)
-            # RBF path: the normal velocity comes from the design, as in the figure
-            [first(compute_sensitivity(am, rbfd, i, 1e-4, case, ThickPenalty(active=false), uh, adjoint.ϕu;
-                wall_shear_corr=S)) for i in eachindex(design_parameters(rbfd))]
+            # the figure's parameter: a single bump along the mesh y axis, ±φᵢ on its side tag
+            compute_gradient(am, SingleBumpRBF(rbfd), case, uh, adjoint.ϕu; wall_shear_corr=S)
         end
         (; CD, CL, dCD=gradient([-1.0, 0.0]), dCL=gradient([0.0, -1.0]))
     end
@@ -229,7 +234,8 @@ if abspath(PROGRAM_FILE) == @__FILE__
     mesh = Symbol(cli_option("mesh", "ag"))
     mesh in keys(FIGURE_MESH) || error("--mesh is ag or va, got $mesh")
     update = "--update" in ARGS
-    update && mesh === :va && error("the baseline of VA's mesh is the reference figure: it is not rebaselined")
+    mesh === :va && error("figure_mesh.msh has no side tags: the per-side gradient cannot run on it (phase 3); " *
+                          "run on the AirfoilGmsh mesh, --mesh=ag")
     out = mkpath(cli_option("out", mktempdir(; cleanup=false)))
     modes = Symbol.(filter(!startswith("--"), ARGS))
     isempty(modes) && (modes = [:steady, :unsteady])

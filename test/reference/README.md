@@ -14,9 +14,9 @@ test:
 
       julia +1.12.6 --startup-file=no --project=. test/reference/figure_case.jl [steady] [unsteady] [--mesh=ag|va] [--out=DIR] [--update]
 
-  With no mode it runs both; the mesh is the AirfoilGmsh one unless
-  `--mesh=va`. On one core the steady mode takes about 8 minutes, the unsteady
-  one about an hour.
+  With no mode it runs both, on the AirfoilGmsh mesh (`--mesh=va` stops with
+  an error since phase 3: VA's mesh has no side tags, below). On one core the
+  steady mode takes about 8 minutes, the unsteady one about an hour.
 
 Each run is checked at two levels (`check_figure`):
 
@@ -46,10 +46,12 @@ uses two stored meshes, made once:
 - `figure_mesh_ag.msh` (`--mesh=ag`, the default): the same mesh made with
   AirfoilGmsh (below), with the side groups. Deleting it remeshes it on the
   next run, which then needs `--update`.
-- `figure_mesh.msh` (`--mesh=va`): the mesh of the reference figure, made by
-  VA's own Gmsh code before AirfoilGmsh replaced it. VA can no longer make it:
-  keep it. It has only the group `airfoil`, so the per-side gradient of
-  phase 3 cannot use it; its baseline is the reference itself.
+- `figure_mesh.msh`: the mesh of the reference figure, made by VA's own Gmsh
+  code before AirfoilGmsh replaced it. VA can no longer make it: keep it. It
+  has only the group `airfoil`, no side tags, so the per-side gradient of
+  phase 3 cannot run on it (sides never come from coordinates), and
+  `--mesh=va` stops with an error. Its runs, `figure_<mode>.csv`, are the
+  reference.
 
 ## Baseline history
 
@@ -73,7 +75,7 @@ the figure:
 | Steady | Picard to rel Δ ≤ 1e-6, steady adjoint |
 | Unsteady | backward Euler, `dt = 0.05`, `t ∈ [0, 19]`, matrix rebuilt every 4 steps, averaged over `t ∈ [10, 13]`; the unsteady adjoint marches back from `t = 19`, and its wall-shear correlation is averaged over the same window (below) |
 | Adjoints | one for CD (boundary value `[-1, 0]`), one for CL (`[0, -1]`) |
-| Gradient | RBF path: `δβ = ±φᵢ`, the vertical displacement of a single RBF bump centred on control point i |
+| Gradient | the figure's parameter (`SingleBumpRBF`): a single RBF bump φᵢ centred on control point i moves the surface along the mesh y axis; the gradient takes `δβ = ±φᵢ`, the size of that move, not projected on the normal. Since phase 3 it is given on its side tag (`airfoil_top` for parameters 1–20, `airfoil_bottom` for 21–40, nothing on `airfoil_base`) and integrated per side like AirfoilTools' velocities; before, the side was the sign of `n_y` |
 
 ## The AirfoilGmsh mesh
 
@@ -130,11 +132,25 @@ cardinal function is narrower and oscillates. So:
 
 - this validation checks the primal and adjoint fields against the figure,
   with the figure's definition of the parameter;
-- the gradient with respect to AirfoilTools v2's parameters is the
-  mesh-motion path (`dh·n/δ`, the displacement actually applied), or
-  `surface_velocity(d, i, side)` from AirfoilTools (phase 3). On this mesh the
-  mesh-motion normal velocity matches the exact one of the AirfoilTools
-  perturbation within 1 %.
+- the gradient with respect to AirfoilTools v2's parameters is
+  `compute_gradient(am, rbfd, …)`, with `surface_velocity(d, i, side)` from
+  AirfoilTools (phase 3); `mesh_motion_gradient` (`dh·n/δ`, the displacement
+  actually applied) verifies it. On this mesh the mesh-motion normal velocity
+  matches the exact one of the AirfoilTools perturbation within 1 %.
+
+The two parameters also differ in direction and in projection:
+
+| | the figure's parameter | AirfoilTools v2's parameter |
+|---|---|---|
+| shape | single bump φᵢ | cardinal function |
+| direction of the move | the mesh y axis | perpendicular to the chord (vertical in the design frame), so rotated by the AoA from the y axis |
+| `δβ` in the gradient | `±φᵢ`, the size of the move, on its side tag (`SingleBumpRBF`) | `V·n`, the normal component of the move |
+
+The normal component of a vertical move is the move times `n_y`. On this
+airfoil `n_y ≥ 0.96` for `x ≥ 0.05` and `≥ 0.99` for `x ≥ 0.1`, but 0.78 at
+`x = 0.01` and 0 at the leading edge. So the direction (2.5° apart here) and
+the projection change the gradient only near the nose, while the shape changes
+it along the whole chord. The acceptance test keeps the figure's parameter.
 
 ## Time window of the unsteady run
 

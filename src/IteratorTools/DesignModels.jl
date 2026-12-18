@@ -39,7 +39,8 @@ end
 """
     perturbation_steps(d, δ) -> Vector
 
-The signed step of each design parameter of `d`, for the finite differences and the mesh-motion gradient: `-δ` for a
+The signed step of each design parameter of `d`, for the finite differences and the mesh-motion gradient
+(`mesh_motion_gradient`, which verifies the analytic one): `-δ` for a
 parameter that moves the lower surface, `+δ` otherwise (AirfoilTools' `parameter_side`). In CST, Hicks-Henne and RBF
 designs `+w` moves a surface up, so every step moves the surface outward. Any number of parameters works.
 """
@@ -50,9 +51,9 @@ perturbation_steps(d::AirfoilDesign, δ::Real) =
     perturbed_airfoil_model(adesign, i, ss, am0, simcase, solver) -> (am1, dh)
 
 The [`AirfoilModel`](@ref) of `adesign` with its parameter `i` moved by `ss`, on the mesh of `am0` deformed to it
-([`Interfaces.deform_airfoil_mesh`](@ref)), and the displacement `dh` of that deformation, which is the exact mesh
-velocity for the sensitivity kernel (`compute_sensitivity(...; mesh_velocity = dh)`). The mesh-motion operator is
-factorized once per baseline and reused for every parameter. Too large a step throws a `MeshQualityError`.
+([`Interfaces.deform_airfoil_mesh`](@ref)), and the displacement `dh` of that deformation: the perturbed designs of
+the finite differences. The mesh-motion operator is factorized once per baseline and reused for every parameter. Too
+large a step throws a `MeshQualityError`.
 """
 function perturbed_airfoil_model(adesign::AirfoilDesign, i::Integer, ss::Real, am0::AirfoilModel, simcase::Airfoil,
                                  solver::AdjSolver)

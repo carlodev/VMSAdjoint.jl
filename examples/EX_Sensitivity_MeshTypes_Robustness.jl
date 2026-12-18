@@ -67,11 +67,10 @@ timesol = (:steady, :steady)
 J(CDCL) = CDCL[1]
 
 thick_penalty = ThickPenalty()   # zero on a 12 % thick airfoil
-solver = AdjSolver(δ=1e-4)
 
 # ---------------------------------------------------------------------------
-# Gradient on each mesh: mesh, primal, adjoint, then each perturbed design
-# deforms the mesh and its displacement gives the normal velocity
+# Gradient on each mesh: mesh, primal, adjoint, then one integral over the sides
+# of the airfoil per design parameter, of AirfoilTools' surface velocity
 # ---------------------------------------------------------------------------
 gradients = map(meshes) do (tag, meshinfo)
     case = Airfoil(MeshParameters((1, 1), 2, meshinfo),
@@ -86,12 +85,7 @@ gradients = map(meshes) do (tag, meshinfo)
         history=get(primal, :history, nothing))
     wall_shear_corr = get(adjoint, :wall_shear_corr, nothing)
 
-    steps = perturbation_steps(rbfd, solver.δ)   # outward on both surfaces
-    grad = map(eachindex(steps)) do i
-        _, dh = perturbed_airfoil_model(rbfd, i, steps[i], am, case, solver)
-        first(compute_sensitivity(am, rbfd, i, steps[i], case, thick_penalty, uh, adjoint.ϕu;
-            mesh_velocity=dh, wall_shear_corr))
-    end
+    grad = compute_gradient(am, rbfd, case, uh, adjoint.ϕu; wall_shear_corr) .+ penalty_gradient(rbfd, thick_penalty)
     @info "$tag: CD = $(CDCL[1]), CL = $(CDCL[2]), $(num_cells(am.problem.model)) cells"
     tag => grad
 end

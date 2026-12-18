@@ -6,6 +6,7 @@ using VMSAdjoint.Interfaces: check_airfoil_model
 using AirfoilTools
 using Gridap
 using Gridap.Geometry
+using LinearAlgebra: norm
 using SegregatedVMSSolver.ParametersDef
 using Test
 
@@ -99,5 +100,60 @@ end
         # VA meshes only from an AirfoilMesh
         @test airfoil_mesh(mesh_case) === coarse
         @test_throws ArgumentError AirfoilModel(ap0, flow_case(GmshMeshParams(msh)))
+    end
+end
+
+# The surface motion per side tag on an AirfoilGmsh mesh, and the phase 3 exit
+# property: on the same mesh, the analytic gradient (AirfoilTools' surface
+# velocity) equals the mesh-motion one ((dh·n)/δ). The property is about the
+# surface velocity, not the flow, so smooth synthetic fields stand in for the
+# primal and the adjoint: no flow solve.
+@testset "surface motion on an AirfoilGmsh mesh" begin
+    cd(mktempdir()) do
+        rbfd = RBFDesign(RBFGeometry(ControlPoints([0.3, 0.6], [0.3, 0.6]),
+            RBFFunctionLocalSupport(RBF_CP4, 0.25)), ap0)
+        am = AirfoilModel(rbfd, mesh_case)
+        model = am.problem.model
+        AoA = angle_of_attack(mesh_case)
+
+        # one mesh motion to a design: every airfoil node moves with the data of its
+        # side tag, the far field stays; the topology and the tags are kept
+        w = design_parameters(rbfd)
+        ap1 = airfoil_points(with_design_parameters(rbfd, w .+ [0.01, 0.0, -0.01, 0.0]))
+        model1, dh = deform_airfoil_mesh(am, ap1, mesh_case)
+        @test mesh_motion_cache!(am, 2).moving_tags == side_tags(model)
+        X0, X1 = Gridap.Geometry.get_node_coordinates(model), Gridap.Geometry.get_node_coordinates(model1)
+        node = Gridap.Geometry.get_vertex_node(model)
+        on_tag(tag) = node[findall(Gridap.Geometry.get_face_mask(get_face_labeling(model), tag, 0))]
+        for tag in side_tags(model)
+            f = side_displacement(am.airfoil, ap1, tag, AoA, 2)
+            @test !isempty(on_tag(tag))
+            @test maximum(n -> norm(X1[n] - X0[n] - f(X0[n])), on_tag(tag)) < 1e-14   # round-off of X0 + d - X0
+        end
+        @test 0.008 < maximum(n -> abs(X1[n][2] - X0[n][2]), on_tag("airfoil_top")) < 0.0105   # near the moved station
+        @test all(X1[n] == X0[n] for tag in ("inlet", "outlet", "limits") for n in on_tag(tag))
+        @test side_tags(model1) == side_tags(model)
+
+        # synthetic primal and adjoint velocities, smooth and nonzero at the wall
+        Vh = FESpace(model, ReferenceFE(lagrangian, VectorValue{2,Float64}, 2))
+        uh = interpolate(x -> VectorValue(x[2]^2 + 0.3x[1], x[1] * x[2] - 0.2x[2]), Vh)
+        ψh = interpolate(x -> VectorValue(cos(x[1]) * x[2], 1 + x[1]^2), Vh)
+        solver = AdjSolver(δ=1e-4)
+        for d in (rbfd, HicksHenneDesign(ap0, [0.3, 0.6], [0.3, 0.6]; t=3), CSTDesign(ap0, 3))
+            ga = compute_gradient(am, d, mesh_case, uh, ψh)
+            gm = mesh_motion_gradient(am, d, mesh_case, solver, uh, ψh)
+            @test ga ≈ gm rtol = 0.05   # P1 interpolation of the velocity on a coarse surface (20 + 12 nodes)
+        end
+
+        # the reference figure's parameter: its own side tag only
+        Vn = VMSAdjoint.IteratorTools.normal_velocity(SingleBumpRBF(rbfd), 1, mesh_case)
+        @test Vn("airfoil_bottom", nothing) === nothing && Vn("airfoil_base", nothing) === nothing
+        @test Vn("airfoil_top", am.problem.sides["airfoil_top"]) !== nothing
+        Vn3 = VMSAdjoint.IteratorTools.normal_velocity(SingleBumpRBF(rbfd), 3, mesh_case)
+        @test Vn3("airfoil_top", nothing) === nothing
+        # a design parameter does not move the other surface
+        Vd = VMSAdjoint.IteratorTools.normal_velocity(rbfd, 1, mesh_case)
+        @test Vd("airfoil_bottom", nothing) === nothing
+        @test_throws ArgumentError Vd("airfoil", nothing)   # no sides from coordinates
     end
 end
