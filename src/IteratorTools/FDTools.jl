@@ -3,6 +3,8 @@
 
 One-sided finite differences of the objective and of `[CD, CL]` for the design
 parameters `idxs`, with the signed steps `perturbation_steps(adesign, solver.δ)`.
+Every primal is `solver.primal`'s, as in the optimization (`solve_primal`), each in
+a PETSc session of its own; the perturbed ones start from the baseline's.
 The design is meshed once with the case's `AirfoilMesh` (`MeshFiles/baseline...`),
 and every perturbed design deforms that mesh, as the adjoint gradient does
 (`perturbed_airfoil_model`). Writes `FD/FD_gradient.csv`.
@@ -29,11 +31,12 @@ function finite_difference_analysis(adjoint_airfoil_problem::AdjointProblem; idx
 
     am = AirfoilModel(adesign, airfoil_case; name="baseline")
     writevtk(am.problem.model, joinpath(fddir,"model_FD_0"))
-    filename = joinpath(fddir, "FD_0")
 
-    uh0,ph0 = solve_inc_primal(am, airfoil_case, filename, tsol; solverp=solver.solverp)
-    fval0, CLCD0 = obj_fun(am, airfoil_case, uh0,ph0,thick_penalty, J)
-    fval_fd, CLCD_fd = iterate_fd(shiftv,idxs, adesign, am, airfoil_case,tsol,thick_penalty, J, solver)
+    fval0, CLCD0, warm = with_petsc(solver.solverp; stage="the baseline primal of the finite differences") do
+        p = solve_primal(am, airfoil_case, tsol; primal=solver.primal, dir=joinpath(fddir, "FD_0"), solverp=solver.solverp)
+        obj_fun(am, airfoil_case, p.uh, p.ph, thick_penalty, J)..., p.warm
+    end
+    fval_fd, CLCD_fd = iterate_fd(shiftv,idxs, adesign, am, airfoil_case,tsol,thick_penalty, J, solver; warm_start=warm)
 
     fval_grad = (fval_fd .- fval0)./shiftv
     CLCD_grad= map(CLCDi-> CLCDi .- CLCD0, CLCD_fd) ./shiftv   # [dCD, dCL] per parameter
@@ -61,10 +64,11 @@ function write_fd_csv(file, idxs, shift, fval_grad, CDCL_grad)
 end
 
 """
-    iterate_fd(shift, idxs, adesign, am0, airfoil_case, tsol, thick_penalty, J, solver)
+    iterate_fd(shift, idxs, adesign, am0, airfoil_case, tsol, thick_penalty, J, solver; warm_start = nothing)
 
 Re-solve the primal flow on each perturbed geometry, for the finite-difference
-gradient.
+gradient: `solver.primal`'s primal (`solve_primal`), started from `warm_start` (the
+baseline's, whose mesh every perturbed one deforms), in a PETSc session per primal.
 
 The perturbed geometries come from [`perturbed_airfoil_model`](@ref), i.e. from
 the *same* code path the adjoint sensitivity uses: both sides of an
@@ -74,7 +78,8 @@ would inject a mesh-dependent difference into `ΔJ` that is unrelated to the
 shape derivative and that, at the small `δ` an FD check needs, can be the same
 order as the signal (Gmsh's unstructured meshes are not even deterministic).
 """
-function iterate_fd(shift::Vector{Float64}, idxs::Vector{Int64}, adesign::AirfoilDesign, am0::AirfoilModel, airfoil_case::Airfoil,tsol::Symbol,thick_penalty, J::Function, solver::AdjSolver)
+function iterate_fd(shift::Vector{Float64}, idxs::Vector{Int64}, adesign::AirfoilDesign, am0::AirfoilModel, airfoil_case::Airfoil,tsol::Symbol,thick_penalty, J::Function, solver::AdjSolver;
+                    warm_start=nothing)
     fddir = "FD"
     mkpath(fddir)
 
@@ -93,12 +98,11 @@ function iterate_fd(shift::Vector{Float64}, idxs::Vector{Int64}, adesign::Airfoi
 
         am_tmp, _ = perturbed_airfoil_model(adesign, i, ss, am0, airfoil_case, solver)
 
-        filename = joinpath(fddir, "FD_$(i)")
-
-
-        uh_tmp,ph_tmp = solve_inc_primal(am_tmp, airfoil_case, filename, tsol; solverp=solver.solverp)
-
-        fval_fd[i], CLCD_fd[i] = obj_fun(am_tmp, airfoil_case, uh_tmp,ph_tmp,thick_penalty, J)
+        fval_fd[i], CLCD_fd[i] = with_petsc(solver.solverp; stage="the primal of perturbation $i") do
+            p = solve_primal(am_tmp, airfoil_case, tsol; primal=solver.primal, dir=joinpath(fddir, "FD_$i"),
+                warm_start, solverp=solver.solverp)
+            obj_fun(am_tmp, airfoil_case, p.uh, p.ph, thick_penalty, J)
+        end
 
     end
 

@@ -23,7 +23,16 @@ Each run is checked at two levels (`check_figure`):
 | level | against | checks |
 |---|---|---|
 | baseline | the stored run on the same mesh, `figure_ag_<mode>.csv` | CD, CL and both gradients to `rtol = 1e-5`: the code reproduces it to round-off |
-| reference | the owner's figure, `figure_<mode>.csv` (VA's mesh) | CD and CL within 2 %; no gradient component changes sign (those above 5 % of the largest); the gradient within 10 % (steady) or 15 % (unsteady) in relative L2 |
+| reference | steady: the owner's figure, `figure_steady.csv` (VA's mesh); unsteady: the steady baseline, `figure_ag_steady.csv` (owner, 2026-12-19) | CD and CL within 2 %; no gradient component changes sign (those above 5 % of the largest); the gradient within 10 % in relative L2 |
+
+The unsteady mode is checked against the steady baseline since 2026-12-19
+(owner's decision): the figure's unsteady curve, `figure_unsteady.csv`, was made
+with the adjoint's former u_y-only condition on `limits`, which kept the
+unsteady adjoint from relaxing (Results, phase 4 correction). With the
+corrected condition, the unsteady gradient is 1.9 % (CD) and 5.5 % (CL) from the
+steady one, and CD and CL are within 0.3 % and 1.5 % of the steady ones (SVMS's
+primal, averaged, against Picard's). The figure's unsteady curve is still drawn
+in `figure_check.png`, for comparison.
 
 The reference is never rebaselined. A change that moves the gradient on
 purpose (a phase changing the method) fails the baseline level; rerun with
@@ -60,6 +69,7 @@ uses two stored meshes, made once:
 | 2026-12-17 | `figure_ag_steady.csv`, `figure_ag_unsteady.csv` | first runs on the AirfoilGmsh mesh, phase 2 code (commit 338eef5) |
 | 2026-12-17 | `figure_ag_steady.csv` | rerun from the stored mesh, same code. The first steady run had generated the mesh in the same process, and differed from every later run by up to 2.7e-6 (CL; dCL 1.8e-6 in L2). Later runs, read from the stored file, agree bit for bit, in `Pkg.test()` and from the command line. No change at the precision of the tables above |
 | 2026-12-18 | `figure_ag_steady.csv`, `figure_ag_unsteady.csv` | phase 3, the per-side gradient: the figure's δβ = ±φᵢ is given per side tag (`SingleBumpRBF`), no longer by the sign of n_y in the mesh frame, and evaluated at the quadrature points instead of interpolated on P2. Steady: only parameters 1, 2, 21, 22 (≤ 0.66 %) and 39, 40 (dCL of 40: −1.3004 → −1.3317, 2.4 %) move by more than 4e-6; the old mask counted the base as lower. Unsteady: the same parameters, by the same amounts (dCL of 40: −1.1721 → −1.2005), with the primal unchanged. The reference level passes in both modes: 2.41 % / 8.79 % steady, 10.95 % / 8.48 % unsteady (CD / CL). Approved by the owner after checking the pictures (small differences, the same trend as phase 2). Written by copying the run CSVs of the final both-mode run (the same `write_figure_csv` as `--update`), and `figure.png` redrawn. This is the baseline later phases are compared against |
+| 2026-12-18 | `figure_ag_steady.csv`, `figure_ag_unsteady.csv` | phase 4, SVMS as the primal. **Steady** (Picard primal): the adjoint now fixes the whole velocity on `limits`, as SVMS's primal does (until phase 3: u_y only); CD +0.013 %, CL +0.20 %, gradient components 0.1–0.6 %; reference level 2.49 % / 8.66 % (from 2.41 % / 8.79 %). **Unsteady:** SVMS's primal (VA's unsteady primal is deleted), averaged over t ∈ [10, 13], every step read back from its snapshots, and the same boundary condition: CD 0.121365 (+0.3 %), CL 0.136941 (+1.6 %, as SVMS's steady flow is from Picard's); the gradient is now 1.9 % (CD) / 5.5 % (CL) from the steady one, against 27.9 % / 11.0 % in phase 3, because the boundary condition was what slowed the unsteady adjoint's relaxation (Results, phase 4 correction). **The unsteady reference level fails** (23.65 % / 16.97 % against 15 %; coefficients and signs pass): the reference figure's unsteady curve has the old condition. Accepted by the owner after checking both pictures, against the rule that the reference level must pass; how the unsteady mode is checked from now on was left open, and decided on 2026-12-19: against the steady baseline (levels, above). Written by copying the run CSVs (byte for byte), and `figure.png` redrawn |
 
 ## The case
 
@@ -211,3 +221,20 @@ Run of 2026-12-17, both modes on the same `figure_mesh.msh`:
   window needs τ ≳ 20 after the primal has settled, e.g. `tF = 33` with
   `t ∈ [10, 13]`: about twice the cost. Not run; the checks here ask for a
   working workflow and reasonable values, not precision.
+
+**Correction (phase 4, 2026-12-18): the slow relaxation came from the
+adjoint's boundary condition on `limits`, not from the viscous time scale.**
+Until phase 3 the adjoint fixed only u_y on `limits`, while the primal fixes
+the whole velocity there. Phase 4 fixes the whole adjoint velocity on `limits`,
+as SVMS's primal does. On the AirfoilGmsh mesh, the CD adjoint marched on the
+frozen steady flow to τ ∈ [6, 9] (the window of `figure_case.jl`) gives a
+gradient 27.6 % from the steady one with u_y only on `limits` (the phase 3
+condition) and 1.9 % with the whole velocity fixed. The table above, and the
+viscous explanation under it, belong to the old condition. The CL adjoint was
+not tested alone; the phase 4 unsteady run (SVMS's primal, full Dirichlet on
+`limits`) is 1.9 % (CD) and 5.5 % (CL) from the steady gradient, against
+27.9 % and 11.0 % in phase 3. The reference figure's unsteady curve was made
+with the old condition, 19.7 % / 9.2 % from its steady curve, so the unsteady
+reference level failed: 23.7 % (CD) and 17.0 % (CL) against 15 %. Since
+2026-12-19 (owner) the unsteady mode's reference is the steady baseline (the
+table of levels above).

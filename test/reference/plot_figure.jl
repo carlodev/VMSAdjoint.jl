@@ -10,8 +10,12 @@
 # dashed).
 #
 # figure_check.png: the runs in DIR (run_<mesh>_<mode>.csv), one row per mode
-# and one column per coefficient, each against the reference (grey band) and
-# the stored baseline of its mesh (dashed).
+# and one column per coefficient, each against its reference (grey band) and
+# the stored baseline of its mesh (dashed). The references are figure_case.jl's
+# (reference_csv): the figure for the steady mode, the steady baseline of the
+# mesh for the unsteady mode (owner, 2026-12-19), whose panels also show the
+# figure's unsteady curve (thin), made with the adjoint's former condition on
+# `limits`.
 
 using Plots
 
@@ -44,7 +48,11 @@ function plot_check(rundir; dir=@__DIR__)
     for mode in ("steady", "unsteady"), mesh in ("ag", "va")
         run = joinpath(rundir, "run_$(mesh)_$mode.csv")
         isfile(run) || continue
-        ref = read_gradient_csv(joinpath(dir, "figure_$mode.csv"))
+        # the reference, as figure_case.jl's reference_csv
+        ref_file = joinpath(dir, mode == "steady" || mesh == "va" ? "figure_steady.csv" : "figure_$(mesh)_steady.csv")
+        ref = read_gradient_csv(ref_file)
+        ref_label = mode == "steady" ? "reference (figure, VA mesh)" : "reference: steady baseline ($(basename(ref_file)))"
+        old = mode == "unsteady" ? read_gradient_csv(joinpath(dir, "figure_unsteady.csv")) : nothing
         # VA's mesh has the reference as its baseline: no separate line
         base_file = joinpath(dir, "figure_$(mesh)_$mode.csv")
         base = mesh != "va" && isfile(base_file) ? read_gradient_csv(base_file) : nothing
@@ -53,11 +61,12 @@ function plot_check(rundir; dir=@__DIR__)
         for (k, name) in ((2, "CL"), (1, "CD"))
             p = plot(; title="$name gradient, $mode, $meshname", xlabel=XLABEL, ylabel="d$name/dw",
                 legend=k == 2 ? :bottomleft : :topright, titlefontsize=11)
-            lo, hi = extrema([ref[k]; new[k]; base === nothing ? Float64[] : base[k]])
+            lo, hi = extrema([ref[k]; new[k]; base === nothing ? Float64[] : base[k]; old === nothing ? Float64[] : old[k]])
             pad = 0.08 * (hi - lo)
             plot!(p; ylims=(lo - pad, hi + pad))
             plot!(p, [20.5, 20.5], [lo - pad, hi + pad]; color=:gray, ls=:dot, label="")
-            plot!(p, ref[k]; lw=6, color=:lightgray, label="reference (VA mesh)")
+            plot!(p, ref[k]; lw=6, color=:lightgray, label=ref_label)
+            old === nothing || plot!(p, old[k]; lw=1, color=:black, label="figure's unsteady curve (former adjoint BC)")
             base === nothing || plot!(p, base[k]; lw=2, ls=:dash, color=2, label="baseline ($(basename(base_file)))")
             scatter!(p, new[k]; ms=3, color=1, markerstrokewidth=0, label="this run")
             push!(panels, p)

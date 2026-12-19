@@ -21,8 +21,9 @@ pressure, so `ϕu, ϕp = solve_inc_adj(...)` works for both:
   `wall_shear_corr` the time-averaged wall-shear correlation per side tag, which
   the gradient needs (`compute_sensitivity(...; wall_shear_corr)`).
 
-`:unsteady` needs `history`, the primal history that `solve_inc_primal(:unsteady)`
-returns; the steady solver ignores it.
+`:unsteady` needs `history`, the primal history that `solve_svms_primal(:unsteady)`
+returns (the velocity at every time step, from SVMS's snapshots); the steady solver
+ignores it.
 """
 function solve_inc_adj(am::AirfoilModel, simcase::Airfoil, d_bc::Vector{Float64}, timed::Symbol, uh, ph; solverp::AdjointSolverParameters=AdjointSolverParameters(), history=nothing)
     solve_inc_adj(am, simcase, d_bc, "inc-adj-$timed", timed, uh, ph; solverp=solverp, history=history)
@@ -34,7 +35,7 @@ function solve_inc_adj(am::AirfoilModel, simcase::Airfoil, d_bc::Vector{Float64}
     elseif timed === :unsteady
         isnothing(history) && throw(ArgumentError(
             "the unsteady adjoint needs the primal history: pass `history`, as returned " *
-            "by solve_inc_primal(am, simcase, :unsteady)"))
+            "by solve_svms_primal(am, simcase, :unsteady; dir)"))
         solve_inc_adj_unsteady(am.problem, simcase, d_bc, filename, uh, ph, history, solverp)
     else
         throw(ArgumentError("timed must be :steady or :unsteady, got :$timed"))
@@ -60,7 +61,7 @@ function solve_inc_adj_steady(prob::AdjFEProblem, simcase::Airfoil, d_boundary::
     Y_adj = velocity_pressure_space(V_adj, Q_adj, linear_backend)
     X_adj = velocity_pressure_space(U_adj, P_adj, linear_backend)
 
-    res_adj, rhs_adj = equations_adjoint(simcase, prob, uh, :steady)
+    res_adj, rhs_adj = equations_adjoint(simcase, prob, uh, :steady; ph)
     op_adj = AffineFEOperator(res_adj, rhs_adj, X_adj, Y_adj)
 
     ctx = solver_context(simcase, dΩ, P_adj, Q_adj; transient=false)
@@ -161,12 +162,24 @@ function solve_inc_adj_unsteady(prob::AdjFEProblem, simcase::Airfoil, d_boundary
     # the snapshots into `uh` itself would overwrite the primal mean the caller
     # holds.
     uh_lin = FEFunction(get_fe_space(uh), copy(get_free_dof_values(uh)))
+    # with the primal's VMS2, the adjoint's needs the primal residual at the same
+    # step: its pressure, and its velocity one step before (the snapshot before;
+    # at t0, the same one: no time term)
+    vms2 = has_reynolds_stress(simcase)
+    vms2 && !hasproperty(history, :PH) && throw(ArgumentError(
+        "the unsteady adjoint VMS2 term needs the primal pressure at every time step: `history.PH`"))
+    ph_lin = vms2 ? FEFunction(get_fe_space(ph), copy(get_free_dof_values(ph))) : nothing
+    uh_prev_lin = vms2 ? FEFunction(get_fe_space(uh), copy(get_free_dof_values(uh))) : nothing
     set_linearization! = function (steps_done::Int)
         nnext = min(matrix_freq_update, (t_length - 1) - steps_done)
         nnext <= 0 && return nothing
         idx_mid = t_length - (steps_done + (nnext + 1) ÷ 2)
         idx_mid = clamp(idx_mid, 1, length(UH))
         copyto!(get_free_dof_values(uh_lin), UH[idx_mid])
+        if vms2
+            copyto!(get_free_dof_values(ph_lin), history.PH[idx_mid])
+            copyto!(get_free_dof_values(uh_prev_lin), UH[max(idx_mid - 1, 1)])
+        end
         return nothing
     end
     set_linearization!(0)
@@ -175,7 +188,7 @@ function solve_inc_adj_unsteady(prob::AdjFEProblem, simcase::Airfoil, d_boundary
     lsolver = linear_solver(linear_backend, ctx)
 
     make_operator = function ()
-        m_adj, res_adj, rhs_adj = equations_adjoint(simcase, prob, uh_lin, :unsteady)
+        m_adj, res_adj, rhs_adj = equations_adjoint(simcase, prob, uh_lin, :unsteady; ph=ph_lin, uh_prev=uh_prev_lin)
         return TransientLinearFEOperator((res_adj, m_adj), rhs_adj, X_adj, Y_adj;
             constant_forms=(true, true))
     end

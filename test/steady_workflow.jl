@@ -18,7 +18,10 @@
 using VMSAdjoint
 using AirfoilTools
 using SegregatedVMSSolver.ParametersDef
+using Gridap
+using LinearAlgebra: norm
 using Test
+import SegregatedVMSSolver
 
 # ---------------------------------------------------------------------------
 # Geometry and design: RBF control points on both surfaces
@@ -88,6 +91,51 @@ cd(mktempdir()) do
     # -----------------------------------------------------------------------
     uhadj, _ = solve_inc_adj(am, airfoil_case, adj_bc, :steady, uh, ph)
     @test all(isfinite, uhadj.free_values)
+
+    # The adjoint VMS2 term, with the primal's (VMS(1; reynolds_stress = true)),
+    # on this flow: the grouped, implicit term is the plain formula
+    # -∫ τm² ∇v ⊙ (Rmadj ⊗ Rm + Rm ⊗ Rmadj) dΩ, with both index orders; without
+    # VMS2, the grouped forms are the former separate SUPG and VMS1 terms.
+    @testset "adjoint VMS2 term" begin
+        prob, dΩ = am.problem, am.problem.dΩ
+        vms2_case = Airfoil(airfoil_case.meshp, airfoil_case.simulationp,
+            StabilizedProblem(VMS(1; reynolds_stress=true)))
+        U = TrialFESpace(prob.V, [VectorValue(1.0, 0.0), VectorValue(0.0, 0.0), VectorValue(0.0, 0.0)])
+        X, Y = MultiFieldFESpace([U, TrialFESpace(prob.Q, 0.0)]), MultiFieldFESpace([prob.V, prob.Q])
+        matrix(form) = assemble_matrix(form, X, Y)
+        rel(A, B) = norm(A - B) / norm(B)
+
+        A_off = matrix(first(equations_adjoint(airfoil_case, prob, uh, :steady)))
+        A_on = matrix(first(equations_adjoint(vms2_case, prob, uh, :steady; ph)))
+
+        Tm = SegregatedVMSSolver.Equations.momentum_stabilization(uh, prob.stab_coeff, airfoil_case)
+        Tc = SegregatedVMSSolver.Equations.continuity_stabilization(uh, prob.stab_coeff, airfoil_case)
+        Rm = transpose(∇(uh)) ⋅ uh + ∇(ph)                       # (uh⋅∇)uh + ∇ph, the steady primal residual
+        Rmadj(u, p) = -∇(p) - transpose(∇(u)) ⋅ uh - ∇(u) ⋅ uh
+        vms2((u, p), (v, q)) = -1 * ∫(Tm * Tm * (∇(v) ⊙ (Rmadj(u, p) ⊗ Rm + Rm ⊗ Rmadj(u, p))))dΩ
+        A_vms2 = matrix(vms2)
+        # the grouped test factor of the adjoint (u′ = τm Rm once per point) is the formula
+        E = VMSAdjoint.Equations
+        u′ = E.primal_fine_scale_velocity(Tm, uh, ph, nothing, vms2_case)
+        grouped((u, p), (v, q)) = ∫((E.adjoint_vms2_test ∘ (∇(v), u′)) ⊙ (Tm * Rmadj(u, p)))dΩ
+        @test rel(matrix(grouped), A_vms2) < 1e-12
+        # and it is in the adjoint's forms: A_on - A_off is it, to the round-off of the whole matrix
+        @test norm(A_on - A_off - A_vms2) < 1e-12 * norm(A_off)
+        @info "adjoint VMS2 term on the steady workflow's flow: ‖VMS2‖/‖adjoint matrix‖ = $(norm(A_vms2) / norm(A_off))"
+        # one index order doubled is another term: ∇v is not symmetric
+        vms2_one_order((u, p), (v, q)) = -2 * ∫(Tm * Tm * (Rmadj(u, p) ⋅ (∇(v) ⋅ Rm)))dΩ
+        @test rel(matrix(vms2_one_order), A_vms2) > 1e-3
+
+        ν = physical_params(airfoil_case).ν
+        former((u, p), (v, q)) = ∫(ν * ∇(v) ⊙ ∇(u) - q * (∇ ⋅ u))dΩ + ∫(v ⊙ Rmadj(u, p))dΩ +
+            ∫((-transpose(∇(v)) ⋅ uh - ∇(v) ⋅ uh - ∇(q)) ⊙ (Tm * Rmadj(u, p)))dΩ +
+            -1 * ∫(Tc ⋅ (∇ ⋅ v) ⊙ (-1 .* (∇ ⋅ u)))dΩ +
+            ∫((-uh ⋅ (∇(v))') ⊙ (Tm * Rmadj(u, p)))dΩ
+        @test rel(A_off, matrix(former)) < 1e-12
+
+        @test_throws ArgumentError equations_adjoint(vms2_case, prob, uh, :steady)   # it needs ph
+        @test_throws ArgumentError solve_inc_primal(am, vms2_case, :steady)          # VA's primal has no VMS2
+    end
 
     # -----------------------------------------------------------------------
     # 5. Gradient: one integral over the sides of the airfoil per design

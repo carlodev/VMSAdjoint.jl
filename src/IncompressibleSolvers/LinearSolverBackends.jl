@@ -63,23 +63,65 @@ function adj_kspsetup(ksp)
 end
 
 """
-    with_petsc(f, solverp::AdjointSolverParameters)
+    with_petsc(f, solverp::AdjointSolverParameters; stage = "the PETSc session")
 
-Run `f()` inside a PETSc session configured with `solverp.petsc_options`.
-Mandatory around any solve that uses `linear_backend = :petsc`, because
-`PETScLinearSolver` may only be built and used while PETSc is initialized:
+Run `f()` in a PETSc session of its own, configured with `solverp.petsc_options`,
+and finalize PETSc after it. The optimization opens one session per design, around
+the whole design step (mesh motion, SVMS primal, adjoint, gradient), not one per
+solve. Needed around any solve with `linear_backend = :petsc`, and around an SVMS
+primal that should not open and close a session of its own:
 
     with_petsc(adjp.solver.solverp) do
-        solve_adjoint_optimization(adjp)
+        ...   # one design
     end
 
 VA's solvers read the options with the prefix `adj_` (`-adj_ksp_type ...`), so
-they do not mix with SVMS's `vel_`/`pres_` options.
+they do not mix with SVMS's `vel_`/`pres_` options, which SVMS adds to the session
+itself.
+
+No PETSc object may outlive the session: one still referenced when PETSc is
+finalized keeps its handle, and its finalizer may destroy it later, in another
+session. So `f` returns plain Julia data, and before finalizing,
+[`check_petsc_objects`](@ref) warns if any PETSc object is left.
 """
-function with_petsc(f::Function, solverp::AdjointSolverParameters)
-    GridapPETSc.with(args=split(solverp.petsc_options)) do
-        f()
-    end
+function with_petsc(f::Function, solverp::AdjointSolverParameters; stage::AbstractString="the PETSc session")
+    GridapPETSc.Init(args=split(solverp.petsc_options))
+    out = f()
+    check_petsc_objects(stage)
+    GridapPETSc.Finalize()
+    return out
+end
+
+"""
+    petsc_objects_left() -> Int
+
+Collective. The number of PETSc objects of GridapPETSc still alive, after a full
+garbage collection, the largest over the MPI ranks. Objects no longer referenced are
+destroyed by that collection; those left are still referenced somewhere.
+
+It reads GridapPETSc's internal counter `_NREFS` (GridapPETSc 0.5.3 and 0.5.9; SVMS
+reads it too), which counts the vectors, matrices, solvers and index sets it creates.
+"""
+function petsc_objects_left()
+    GC.gc()
+    return MPI.Allreduce(GridapPETSc._NREFS[], max, MPI.COMM_WORLD)
+end
+
+"""
+    check_petsc_objects(stage) -> Int
+
+Collective. Warn, on the main rank, if PETSc objects are still alive after `stage`
+(see [`petsc_objects_left`](@ref)), and return their number. Called at the end of
+every PETSc session, and inside a design after each stage, to locate a leak: drop
+the reference that keeps the object, or destroy it with `GridapPETSc.Finalize(obj)`.
+The run goes on (owner, 2026-12-18); the tests fail on a nonzero count.
+"""
+function check_petsc_objects(stage::AbstractString)
+    n = petsc_objects_left()
+    n == 0 || MPI.Comm_rank(MPI.COMM_WORLD) != 0 ||
+        @warn "$n PETSc objects are still alive after $stage: they would outlive the PETSc session of this " *
+              "design. Something still references them (see check_petsc_objects)."
+    return n
 end
 
 #############################################################################

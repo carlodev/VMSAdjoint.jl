@@ -11,6 +11,10 @@ on:
       figure_modes:
         description: 'Modes of the acceptance test (test/figure_test.jl): steady, or steady,unsteady (about an hour more)'
         default: 'steady'
+      full_tests:
+        description: 'Also the unsteady separate jobs of test/design_jobs.jl (about 3 minutes more locally)'
+        type: boolean
+        default: false
 concurrency:
   # Skip intermediate builds: always.
   # Cancel intermediate builds: only if it is a pull request build.
@@ -72,6 +76,7 @@ jobs:
         env:
           VMSADJOINT_FIGURE_MODES: ${{ inputs.figure_modes || 'steady' }}
           VMSADJOINT_FIGURE_OUT: ${{ runner.temp }}/figure
+          VMSADJOINT_FULL_TESTS: ${{ inputs.full_tests && '1' || '0' }}
       # The acceptance test's runs, also when it fails: draw them with
       # test/reference/plot_figure.jl --check=DIR
       - uses: actions/upload-artifact@v4

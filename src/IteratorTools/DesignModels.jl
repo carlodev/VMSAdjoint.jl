@@ -63,14 +63,17 @@ function perturbed_airfoil_model(adesign::AirfoilDesign, i::Integer, ss::Real, a
 end
 
 """
-    design_model(design, baseline, simcase, solver; name) -> (am, baseline)
+    design_model(design, baseline, simcase, solver; name, remesh = true) -> (am, baseline)
 
 The [`AirfoilModel`](@ref) of `design` in the optimization: the mesh of `baseline` deformed to the design's airfoil.
 When the deformed mesh fails the quality check (`MeshQualityError`), the design is remeshed with AirfoilGmsh instead,
 into `<folder>/<name>...`, and that mesh becomes the baseline of the next designs. Returns the model and the baseline.
+
+With `remesh = false` the `MeshQualityError` is thrown instead: the separate-job mode (`primal_job`, `adjoint_job`)
+recomputes each design's mesh from the baseline file, which a Gmsh remeshing would not reproduce.
 """
 function design_model(design::AirfoilDesign, baseline::AirfoilModel, simcase::Airfoil, solver::AdjSolver;
-                      name::AbstractString)
+                      name::AbstractString, remesh::Bool=true)
     ap = airfoil_points(design)
     ap == baseline.airfoil && return baseline, baseline
     try
@@ -78,6 +81,8 @@ function design_model(design::AirfoilDesign, baseline::AirfoilModel, simcase::Ai
         return AirfoilModel(ap, model, simcase), baseline
     catch e
         e isa MeshQualityError || rethrow()
+        remesh || throw(MeshQualityError("$(e.msg). The separate-job mode does not remesh: mesh this design " *
+                                         "(mesh_airfoil) and use that .msh as the baseline of the next designs"))
         @warn "The baseline mesh does not deform to this design, remeshing it as $name ($(e.msg))"
         am = AirfoilModel(design, simcase; name)
         return am, am

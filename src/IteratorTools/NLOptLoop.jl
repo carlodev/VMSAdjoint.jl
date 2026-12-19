@@ -27,7 +27,7 @@ function solve_adjoint_optimization(adjp::AdjointProblem)
     NLopt.upper_bounds!(opt, ub)
 
     baseline = AirfoilModel(adjp.adesign, adjp.vbcase; name="baseline")
-    scache = SharedCache(-1, Float64[], Float64[], adjp, baseline)
+    scache = SharedCache(0, nothing, adjp, baseline)
 
     opt_loop_obj = (x,g) -> f_and_∇f(x,g, scache)
 
@@ -46,86 +46,112 @@ end
     SharedCache
 
 State carried between the evaluations of the optimization loop: the iteration
-count, the free values of the previous design's primal (`uh0`, `ph0`, empty
-before the first design), which warm-start the next primal when the number of
-DOFs allows it, the problem, and the baseline model whose mesh every design
-deforms (replaced when a design is remeshed, see `design_model`).
+count, what warm-starts the next primal (`warm`: the previous design's SVMS
+field files, or its Picard fields; `nothing` before the first design and after a
+remesh, see `solve_primal`), the problem, and the baseline model whose mesh every
+design deforms (replaced when a design is remeshed, see `design_model`).
 """
 mutable struct SharedCache{TA<:AdjointProblem}
     iter::Int64
-    uh0::Vector{Float64}
-    ph0::Vector{Float64}
+    warm::Any
     adjp::TA
     baseline::AirfoilModel
 end
 
-function f_and_∇f(w::Vector{Float64}, grad::Vector{Float64}, cache::SharedCache)
-    @unpack iter, adjp = cache
-    uh0 = isempty(cache.uh0) ? nothing : cache.uh0
-    ph0 = isempty(cache.ph0) ? nothing : cache.ph0
-    @unpack J, adesign, vbcase, timesol,solver = adjp
-    @unpack thick_penalty,regularization = solver
+"""
+    f_and_∇f(w, grad, cache) -> J
 
-    iter = iter+1
+One design of the optimization, in a PETSc session of its own (`with_petsc`):
+the mesh of the design (the baseline mesh deformed to it), the primal
+(`AdjSolver.primal`), the objective, the adjoint and the gradient, written to
+`grad`. SVMS's output goes to `results/design_<iter>/`, with the design's summary
+(`summary.jld2`, [`load_design`](@ref)), and one row to `results/history.csv`.
+After each stage, `check_petsc_objects` warns about PETSc objects left alive.
+"""
+function f_and_∇f(w::Vector{Float64}, grad::Vector{Float64}, cache::SharedCache)
+    @unpack adjp = cache
+    @unpack vbcase, timesol, solver = adjp
+    iter = cache.iter + 1
     @info "Iteration $iter started"
     println("Design parameters = $w")
+    design_dir = joinpath("results", "design_$iter")
+    mkpath(design_dir)
 
+    fval, adj_sol, baseline, warm, d, Ju, Jt = with_petsc(solver.solverp; stage="design $iter") do
+        # the design of the weights w, on the baseline mesh deformed to it
+        d = design_at(adjp, w, iter)
+        am, baseline = design_model(d, cache.baseline, vbcase, solver; name="design_$iter")
+        writevtk(am.problem.model, joinpath(design_dir, "model"))
+        # a remeshed design has another mesh: the previous fields cannot warm-start it
+        warm_start = baseline === cache.baseline ? cache.warm : nothing
+        check_petsc_objects("the mesh of design $iter")
 
-    #the design of the weights w, on the baseline mesh deformed to it
-    adesign = with_design_parameters(adesign, w)
-    adesign = regularize_airfoil(adesign, iter, regularization) #design regularization
-    am, cache.baseline = design_model(adesign, cache.baseline, vbcase, solver; name="design_$iter")
+        primal = solve_primal(am, vbcase, timesol[1]; primal=solver.primal, dir=joinpath(design_dir, "primal"),
+            warm_start, solverp=solver.solverp)
+        check_petsc_objects("the primal of design $iter")
 
-    writevtk(am.problem.model, "model_$iter")
+        e = evaluate_design(am, d, adjp, primal; dir=design_dir, label="design $iter")
+        e.fval, AdjSolution(iter, e.fval, e.CDCL, copy(w), e.g, am, e.adj_bc, primal.uh, primal.ph, e.uhadj, e.phadj),
+            baseline, primal.warm, d, e.Ju, e.Jt
+    end
+    grad[:] = adj_sol.fgrad
+    append_history_csv(joinpath("results", "history.csv"), adj_sol)
+    save_design_summary(joinpath(design_dir, SUMMARY_FILE), adjp, d;
+        surface_dir=solver.primal === :svms ? joinpath(design_dir, "primal", "surface") : nothing,
+        iter, w, fval, adj_sol.CDCL, Ju, Jt)
+    @info "Iteration $iter completed"
 
+    cache.iter = iter
+    cache.baseline = baseline
+    cache.warm = warm
+    return fval
+end
 
-    #Solve Primal, warm-started from the previous design's solution when the
-    #DOF layout allows it (see set_free_values!)
-    filename = "sol_$(iter)"
-    primal = solve_inc_primal(am, vbcase, filename, timesol[1];
-        uh0=uh0, ph0=ph0, solverp=solver.solverp)
+"""
+    design_at(adjp, w, iter) -> AirfoilDesign
+
+The design of the optimization at iteration `iter` for the weights `w`: the design
+of `adjp` with the parameters `w`, smoothed when the regularization of
+`adjp.solver` is due at `iter` (`regularize_airfoil`). The optimization and the
+separate-job mode (`primal_job`, `adjoint_job`) both build it here, so a design is
+rebuilt from `w` and `iter` alone.
+"""
+design_at(adjp::AdjointProblem, w::AbstractVector{<:Real}, iter::Integer) =
+    regularize_airfoil(with_design_parameters(adjp.adesign, collect(Float64, w)), Int64(iter),
+                       adjp.solver.regularization)
+
+"""
+    evaluate_design(am, d, adjp, primal; dir, label) -> (; fval, CDCL, adj_bc, uhadj, phadj, Ju, Jt, g)
+
+Everything of the design `d` after its primal: the objective `fval` and `CDCL`
+from the primal fields `primal.uh`, `primal.ph` on the model `am`, the adjoint
+(`adjp.timesol[2]`, written to `dir/adjoint`) with the adjoint boundary value
+`adj_bc = -dJ/d[CD, CL]`, and the gradient `g`, the adjoint part `Ju` plus the
+thickness-penalty part `Jt`. `primal.history` is the snapshot history the unsteady
+adjoint needs (`nothing` when steady). Called in the design's PETSc session, by the
+optimization (`f_and_∇f`) and by `adjoint_job`; `label` names the design in the
+PETSc leak warning.
+"""
+function evaluate_design(am::AirfoilModel, d::AirfoilDesign, adjp::AdjointProblem, primal;
+                         dir::AbstractString, label::AbstractString)
+    (; J, vbcase, timesol, solver) = adjp
     (; uh, ph) = primal
-
-    fval, CDCL = obj_fun(am, vbcase, uh,ph, thick_penalty, J)
-    #### Adjoint Boundary Conditions
-    #use the CLCD value to set the Boundary Condition
-
-    adj_bc = -dJobj_fun(J, CDCL)
-
-    #### Start Computing the Gradient ####
+    fval, CDCL = obj_fun(am, vbcase, uh, ph, solver.thick_penalty, J)
+    adj_bc = -dJobj_fun(J, CDCL)   # the adjoint boundary value on the airfoil
 
     # the unsteady adjoint needs the primal history, and returns the wall-shear
     # correlation the gradient uses instead of the product of uh and uhadj
-    adjoint = solve_inc_adj(am, vbcase, adj_bc, "inc-adj-"*string( timesol[2]) *"-$iter", timesol[2], uh, ph;
-        solverp=solver.solverp, history=get(primal, :history, nothing))
-    uhadj, phadj = adjoint.ϕu, adjoint.ϕp
+    adjoint = solve_inc_adj(am, vbcase, adj_bc, joinpath(dir, "adjoint"), timesol[2], uh, ph;
+        solverp=solver.solverp, history=primal.history)
+    check_petsc_objects("the adjoint of $label")
 
     # one surface integral per parameter, with AirfoilTools' surface velocity of
-    # the design: no mesh motion per parameter (the mesh moved once, above)
-    Ju = compute_gradient(am, adesign, vbcase, uh, uhadj;
-        wall_shear_corr=get(adjoint, :wall_shear_corr, nothing))
-    Jt = penalty_gradient(adesign, thick_penalty)
+    # the design: no mesh motion per parameter (the mesh moved once)
+    Ju = compute_gradient(am, d, vbcase, uh, adjoint.ϕu; wall_shear_corr=get(adjoint, :wall_shear_corr, nothing))
+    Jt = penalty_gradient(d, solver.thick_penalty)
     @info "Adjoint Gradient: $Ju"
     @info "Thickness Penalty Gradient: $Jt"
-    grad[:] = Ju+Jt #update the gradients
-
-
-    ### Save the Solution ###
-    #update values iteration
-    adj_sol = AdjSolution(iter, fval, CDCL, w, grad, am, adj_bc, uh, ph, uhadj, phadj)
-
-    mkpath("results")
-    append_history_csv(joinpath("results", "history.csv"), adj_sol)
-    @info "Iteration $iter completed"
-
-    ### update the cache
-    cache.iter = iter
-    cache.uh0 = copy(get_free_dof_values(uh))
-    cache.ph0 = copy(get_free_dof_values(ph))
-
-
-
-    return fval
+    return (; fval, CDCL, adj_bc, uhadj=adjoint.ϕu, phadj=adjoint.ϕp, Ju, Jt, g=Ju + Jt)
 end
 
 

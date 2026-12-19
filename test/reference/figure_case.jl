@@ -11,9 +11,15 @@
 # - the baseline: the stored run of the same mesh, which the code must
 #   reproduce to round-off. A change that moves the gradient on purpose
 #   rebaselines it with --update, and says why in README.md;
-# - the reference: the owner's figure (figure_<mode>.csv, VA's mesh), never
-#   rebaselined. Every gradient component keeps its sign, and the gradient
-#   stays within REFERENCE_TOL of it.
+# - the reference (reference_csv), never rebaselined to make a run pass. Every
+#   gradient component keeps its sign, and the gradient stays within
+#   REFERENCE_TOL of it. Steady: the owner's figure (figure_steady.csv, VA's
+#   mesh). Unsteady (owner, 2026-12-19): the steady baseline of the run's mesh
+#   (figure_ag_steady.csv), with the same tolerances. The figure's unsteady
+#   curve (figure_unsteady.csv) was made with the adjoint's former u_y-only
+#   condition on `limits`, which kept the unsteady adjoint from relaxing
+#   (README.md, Results); with the corrected condition the unsteady gradient is
+#   within a few % of the steady one.
 #
 # Pkg.test() runs the steady mode on the AirfoilGmsh mesh (test/figure_test.jl);
 # CI does too, on every push. At the end of every phase both modes are run here
@@ -48,8 +54,10 @@ const FIGURE_MESH = Dict(:va => joinpath(FIGURE_DIR, "figure_mesh.msh"),
 
 # Steady: dt enters only the stabilization. Unsteady: the primal settles by
 # t ≈ 10, so the window starts there; with tF = 19 the adjoint has had
-# τ = tF - t ∈ [6, 9] over it: the shape of the gradient, not yet its magnitude
-# (τ ≳ 20 for ≈ 2 %, e.g. tF = 33). README.md, "Time window of the unsteady run".
+# τ = tF - t ∈ [6, 9] over it. With the adjoint's full Dirichlet on `limits`
+# (phase 4) that is enough: the CD gradient is within 2 % of the steady one.
+# Until phase 3 (u_y only on limits) it was 28 % off and needed τ ≳ 20.
+# README.md, "Time window of the unsteady run" and its phase 4 correction.
 time_parameters(mode::Symbol) =
     mode === :unsteady ? TimeParameters(dt=0.05, tF=19.0, time_window=(10.0, 13.0)) :
     TimeParameters(dt=0.05, tF=10.0)
@@ -84,7 +92,7 @@ function figure_case(mode::Symbol=:steady)
     meshinfo = figure_mesh_options(ap0)
     case = Airfoil(MeshParameters((1, 1), 2, meshinfo),
         SimulationParameters(time_parameters(mode), physicalp,
-            SolverParameters(θ=1.0, matrix_freq_update=4),
+            SolverParameters(θ=1.0, matrix_freq_update=4, petsc_options=svms_petsc_options()),
             ExportParameters(vtu_interval=0, printinitial=false, printmodel=false, name_tags=["airfoil"],
                 fieldexport=[["uh", "ph"]])),
         StabilizedProblem(VMS(2)))
@@ -111,8 +119,9 @@ end
 
 Primal, adjoints for CD and CL (boundary values [-1, 0] and [0, -1]) and the
 gradient per design parameter, all `mode` (`:steady` or `:unsteady`), on the
-stored mesh `mesh`. The steady primal runs to its Picard tolerance; the
-unsteady one is averaged over the window.
+stored mesh `mesh`. The steady primal is VA's, run to its Picard tolerance; the
+unsteady one is SVMS's (phase 4), averaged over the window, with every time step
+kept for the adjoint.
 """
 function run_figure_case(mode::Symbol, workdir; mesh::Symbol=:ag)
     mesh === :va && error("figure_mesh.msh has only the group `airfoil`, no side tags: the per-side gradient " *
@@ -121,7 +130,8 @@ function run_figure_case(mode::Symbol, workdir; mesh::Symbol=:ag)
     (; rbfd, case) = figure_case(mode)
     cd(workdir) do
         am = AirfoilModel(rbfd, figure_mesh(mesh, rbfd, case), case)
-        primal = solve_inc_primal(am, case, mode)   # steady: Picard to its tolerance
+        primal = mode === :steady ? solve_inc_primal(am, case, mode) :   # Picard to its tolerance
+                 solve_svms_primal(am, case, mode; dir=joinpath(pwd(), "svms_primal"))
         (; uh, ph) = primal
         _, (CD, CL) = obj_fun(am, case, uh, ph, ThickPenalty(active=false), first)
 
@@ -168,11 +178,22 @@ end
 # moves the gradient far more.
 const BASELINE_RTOL = 1e-5
 
-# Against the reference figure (VA's mesh). Measured on the AirfoilGmsh mesh,
-# 2026-12-17: CD, CL within 0.8 %; gradient 2.3 % (CD) and 7.7 % (CL) steady,
-# 11 % and 7.5 % unsteady (relative L2), no sign change. The limits leave room
-# for the meshes' noise (README.md) and the changes the phases make to the method.
-const REFERENCE_TOL = (coefficients=0.02, steady=0.10, unsteady=0.15)
+# Against the reference (reference_csv). Measured on the AirfoilGmsh mesh,
+# 2026-12-18 (phase 4): steady against the figure, CD and CL within 0.8 %,
+# gradient 2.49 % (CD) and 8.66 % (CL) in relative L2, no sign change;
+# unsteady against the steady baseline, CD +0.3 %, CL +1.6 %, gradient 1.9 %
+# and 5.5 %. The limits leave room for the meshes' noise (README.md) and the
+# changes the phases make to the method.
+const REFERENCE_TOL = (coefficients=0.02, gradient=0.10)
+
+"""
+    reference_csv(mode, mesh) -> String
+
+The reference of a run of `mode` on `mesh`: the owner's steady figure for the
+steady mode; the steady baseline of `mesh` for the unsteady mode (owner,
+2026-12-19; see the header of this file).
+"""
+reference_csv(mode::Symbol, mesh::Symbol) = mode === :steady ? figure_csv(:steady, :va) : figure_csv(:steady, mesh)
 # Signs are checked where the reference is above this fraction of its largest
 # component (the smallest is 1 % of it, for CL)
 const SIGN_FLOOR = 0.05
@@ -183,14 +204,15 @@ relative_l2(a, b) = norm(a - b) / norm(b)
     check_figure(res, mode; mesh = :ag, baseline = true)
 
 The tests of a run `res` of `mode` on `mesh`: against the stored baseline of
-the mesh (skipped with `baseline = false`, when rebaselining), and against the
-reference figure.
+the mesh (skipped with `baseline = false`, when rebaselining), and against its
+reference (`reference_csv`).
 """
 function check_figure(res, mode::Symbol; mesh::Symbol=:ag, baseline::Bool=true)
-    ref = read_figure_csv(figure_csv(mode, :va))
+    ref_file = reference_csv(mode, mesh)
+    ref = read_figure_csv(ref_file)
     pct(a, b) = round(100relative_l2(a, b), digits=2)
     @info "figure, $mode, $mesh mesh: CD = $(round(res.CD, sigdigits=6)), CL = $(round(res.CL, sigdigits=6)); " *
-          "gradient vs reference $(pct(res.dCD, ref.dCD)) % (CD), $(pct(res.dCL, ref.dCL)) % (CL)"
+          "gradient vs reference ($(basename(ref_file))) $(pct(res.dCD, ref.dCD)) % (CD), $(pct(res.dCL, ref.dCL)) % (CL)"
     @testset "figure, $mode, $mesh mesh" begin
         if baseline
             @testset "baseline ($(basename(figure_csv(mode, mesh))))" begin
@@ -201,13 +223,13 @@ function check_figure(res, mode::Symbol; mesh::Symbol=:ag, baseline::Bool=true)
                 @test res.dCL ≈ base.dCL rtol = BASELINE_RTOL
             end
         end
-        @testset "reference ($(basename(figure_csv(mode, :va))))" begin
+        @testset "reference ($(basename(ref_file)))" begin
             @test res.CD ≈ ref.CD rtol = REFERENCE_TOL.coefficients
             @test res.CL ≈ ref.CL rtol = REFERENCE_TOL.coefficients
             for (g, gref) in ((res.dCD, ref.dCD), (res.dCL, ref.dCL))
                 k = findall(abs.(gref) .≥ SIGN_FLOOR * maximum(abs, gref))
                 @test k[sign.(g[k]) .!= sign.(gref[k])] == Int[]   # the parameters whose sign changed
-                @test relative_l2(g, gref) ≤ REFERENCE_TOL[mode]
+                @test relative_l2(g, gref) ≤ REFERENCE_TOL.gradient
             end
         end
     end

@@ -1,5 +1,5 @@
 #############################################################################
-# Primal incompressible Navier–Stokes solvers (steady / unsteady VMS)
+# VA's steady primal incompressible Navier–Stokes solver (the verification primal)
 #############################################################################
 
 """
@@ -88,53 +88,56 @@ end
 #############################################################################
 
 """
-    solve_inc_primal(am, simcase, [filename,] timed::Symbol; uh0=nothing, ph0=nothing,
+    solve_inc_primal(am, simcase, [filename,] :steady; uh0=nothing, ph0=nothing,
                      solverp=AdjointSolverParameters())
 
-Solve the primal incompressible flow problem, `timed ∈ (:steady, :unsteady)`, on
-the mesh of `am` (its [`AdjFEProblem`](@ref)).
-When `filename` is omitted it defaults to `"inc-primal-<timed>"`.
+VA's steady coupled primal on the mesh of `am` (its [`AdjFEProblem`](@ref)), kept
+to verify gradients: the production primal is SVMS's ([`solve_svms_primal`](@ref),
+phase 4). It has SVMS's boundary conditions and equations, solved coupled.
+When `filename` is omitted it defaults to `"inc-primal-steady"`.
 `solverp.linear_backend` selects the linear solver (see [`linear_solver`](@ref)).
 
-`:steady` is a Picard loop, configured by `solverp.picard`
-([`PicardParameters`](@ref)): it ends at the tolerance, when the residual
-stalls, or at the cap. `:unsteady` rebuilds its operator every
-`SolverParameters.matrix_freq_update` steps of the case, the primal's setting.
+A Picard loop, configured by `solverp.picard` ([`PicardParameters`](@ref)): it ends
+at the tolerance, when the residual stalls, or at the cap. It starts from `uh0`,
+`ph0` (FE functions or free values) when given and of the right size.
 
-Returns a named tuple whose first two entries are the velocity and pressure,
-so `uh, ph = solve_inc_primal(...)` works for both:
-- `:steady`: `(; uh, ph, picard)`, with `picard` how the loop ended:
-  `(; status, iterations, rel_du, rel_dp, residuals)`, `status ∈ (:converged,
-  :stalled, :maxiter)` and `residuals` the `max(rel Δu, rel Δp)` of every sweep;
-- `:unsteady`: `(; uh, ph, history)`, with `uh, ph` the time averages over
-  `time_window` and `history = (; UH, PH)` the free values of every step, which
-  the unsteady adjoint needs (`solve_inc_adj(...; history)`).
+Returns `(; uh, ph, picard)`, with `picard` how the loop ended:
+`(; status, iterations, rel_du, rel_dp, residuals)`, `status ∈ (:converged,
+:stalled, :maxiter)` and `residuals` the `max(rel Δu, rel Δp)` of every sweep.
+
+VA's unsteady primal is gone (phase 4): unsteady primals are SVMS's.
 """
 function solve_inc_primal(am::AirfoilModel, simcase::Airfoil, timed::Symbol; uh0=nothing, ph0=nothing, solverp::AdjointSolverParameters=AdjointSolverParameters())
     solve_inc_primal(am, simcase, "inc-primal-$timed", timed; uh0=uh0, ph0=ph0, solverp=solverp)
 end
 
 function solve_inc_primal(am::AirfoilModel, simcase::Airfoil, filename::String, timed::Symbol; uh0=nothing, ph0=nothing, solverp::AdjointSolverParameters=AdjointSolverParameters())
-    if timed === :steady
-        solve_inc_primal_steady(am.problem, simcase, filename, uh0, ph0, solverp)
-    elseif timed === :unsteady
-        solve_inc_primal_unsteady(am.problem, simcase, filename, uh0, ph0, solverp.linear_backend)
-    else
-        throw(ArgumentError("timed must be :steady or :unsteady, got :$timed"))
-    end
+    timed === :unsteady && throw(ArgumentError(
+        "VA's unsteady primal was removed in phase 4: use SVMS's, solve_svms_primal(am, simcase, :unsteady; dir)"))
+    timed === :steady || throw(ArgumentError("timed must be :steady, got :$timed"))
+    # the adjoint would have the VMS2 term of a primal that has not: refuse rather than mix
+    has_reynolds_stress(simcase) && throw(ArgumentError(
+        "VA's Picard primal has no second VMS term (VMS(order; reynolds_stress = true)): use SVMS's, " *
+        "solve_svms_primal or AdjSolver(primal = :svms)"))
+    return solve_inc_primal_steady(am.problem, simcase, filename, uh0, ph0, solverp)
 end
 
 #############################################################################
 # Spaces and measures
 #############################################################################
 
+"""
+    create_primal_spaces(model, simcase) -> (V, Q)
+
+The test spaces of the primal, with SVMS's boundary conditions for an
+`Airfoil` (`create_boundary_conditions`): the whole velocity on `inlet`,
+`limits` and `airfoil`, in this order, and the pressure on `outlet`.
+"""
 function create_primal_spaces(model, simcase::Airfoil)
     order = fe_order(simcase)
     D = space_dim(simcase)
     reffeᵤ = ReferenceFE(lagrangian, VectorValue{D,Float64}, order)
-    V = TestFESpace(model, reffeᵤ, conformity=:H1,
-        dirichlet_tags=["inlet", "limits", "airfoil"],
-        dirichlet_masks=[full_mask(D), wall_normal_mask(D), full_mask(D)])
+    V = TestFESpace(model, reffeᵤ, conformity=:H1, dirichlet_tags=["inlet", "limits", "airfoil"])
     reffeₚ = ReferenceFE(lagrangian, Float64, order)
     Q = TestFESpace(model, reffeₚ, conformity=:H1, dirichlet_tags=["outlet"])
 
@@ -170,10 +173,35 @@ function picard_stalled(residuals::AbstractVector{<:Real}, picard::PicardParamet
     return minimum(@view residuals[n-k+1:n]) >= picard.stall_ratio * minimum(@view residuals[1:n-k])
 end
 
+"""
+The relative change below which a stalled Picard loop has converged as far as the
+arithmetic allows: with a tolerance under it, the increments stop decreasing at
+round-off, which is convergence, not an unstable steady state.
+"""
+const PICARD_ROUNDOFF = 1e-8
+
+"""
+    picard_status(residuals, picard::PicardParameters) -> Symbol
+
+How the Picard loop stands after the sweeps whose residuals (`max(rel Δu, rel Δp)`)
+are `residuals`: `:converged` at the tolerance, or when it stalls (`picard_stalled`)
+below [`PICARD_ROUNDOFF`](@ref); `:stalled` when it stalls above; `:running`
+otherwise.
+"""
+function picard_status(residuals::AbstractVector{<:Real}, picard::PicardParameters)
+    residuals[end] <= picard.tol && return :converged
+    picard_stalled(residuals, picard) || return :running
+    k = picard.stall_window
+    return minimum(@view residuals[end-k+1:end]) <= PICARD_ROUNDOFF ? :converged : :stalled
+end
+
 "Log how the Picard loop of the steady primal ended."
 function log_picard(report, picard::PicardParameters)
     (; status, iterations, rel_du, rel_dp) = report
-    if status === :converged
+    if status === :converged && max(rel_du, rel_dp) > picard.tol
+        @info "Steady primal converged to round-off in $iterations Picard sweeps: the increments stopped " *
+              "decreasing below $PICARD_ROUNDOFF (rel Δu = $rel_du, rel Δp = $rel_dp, tol $(picard.tol))"
+    elseif status === :converged
         @info "Steady primal converged in $iterations Picard sweeps: rel Δu = $rel_du, rel Δp = $rel_dp (tol $(picard.tol))"
     elseif status === :stalled
         @warn "Steady primal: the Picard residual stalled after $iterations sweeps " *
@@ -230,11 +258,9 @@ function solve_inc_primal_steady(prob::AdjFEProblem, simcase::Airfoil, filename,
         push!(residuals, max(rel_du, rel_dp))
         @info "Steady primal, Picard iteration $i/$(picard.maxiter): rel Δu = $rel_du, rel Δp = $rel_dp"
 
-        if residuals[end] <= picard.tol
-            status = :converged
-            break
-        elseif picard_stalled(residuals, picard)
-            status = :stalled
+        s = picard_status(residuals, picard)
+        if s !== :running
+            status = s
             break
         end
     end
@@ -261,101 +287,15 @@ function solve_steady_primal(uh, ph, X, Y, simcase, prob::AdjFEProblem, solver)
 end
 
 #############################################################################
-# Unsteady solver
+# Averages of snapshot series
 #############################################################################
-
-function solve_inc_primal_unsteady(prob::AdjFEProblem, simcase::Airfoil, filename, uh00, ph00, linear_backend::Symbol=:cpu)
-    D = space_dim(simcase)
-    (; order, Ω, dΩ) = prob
-    (; t0, tF, dt, time_window) = time_params(simcase)
-    (; θ) = solver_params(simcase)
-    (; u_in) = physical_params(simcase)
-    (; vtu_interval) = export_params(simcase) # a .vtu every vtu_interval steps; 0: only the initial one
-    (; matrix_freq_update) = solver_params(simcase) # rebuild+refactorize the operator every N steps
-
-    V, Q = create_primal_spaces(prob.model, simcase)
-
-    u0 = ConstantInTime(VectorValue(u_in...))
-    u_walls = ConstantInTime(VectorValue(zeros(D)...))
-    p0 = ConstantInTime(0.0)
-
-    U = TransientTrialFESpace(V, [u0, u0, u_walls])
-    P = TransientTrialFESpace(Q, p0)
-
-    Y = velocity_pressure_space(V, Q, linear_backend)
-    X = velocity_pressure_space(U, P, linear_backend)
-
-    uh0 = interpolate(u0(0.0), U(0.0))
-    ph0 = interpolate(p0(0.0), P(0.0))
-
-    # Impulsive start from the freestream interpolant: the start-up transient is
-    # what seeds the wake instability. Initializing from the converged steady
-    # solution (a Picard solve) instead would place the flow exactly on the
-    # unstable equilibrium with no perturbation to grow, pinning it at steady
-    # state and suppressing vortex shedding. A caller may still warm-start from a
-    # supplied field by passing uh00/ph00.
-    set_free_values!(uh0, uh00, "uh (unsteady init)")
-    set_free_values!(ph0, ph00, "ph (unsteady init)")
-
-    xh0 = interpolate([uh0, ph0], X(t0))
-
-    # the velocity the operator is linearized about, advanced once per chunk
-    uh_lin = FEFunction(U(t0), copy(get_free_dof_values(uh0)))
-
-    UH = [copy(uh0.free_values)]
-    PH = [copy(ph0.free_values)]
-
-    res_path = "Results_unsteady_primal"
-    # `filename` may carry a directory (iterate_fd passes "FD/FD_i")
-    mkpath(joinpath(res_path, dirname(filename)))
-
-    ctx = solver_context(simcase, dΩ, P, Q; transient=true)
-    lsolver = linear_solver(linear_backend, ctx)
-
-    # rebuilt once per chunk, around the current value of uh_lin;
-    # `constant_forms` is what lets Gridap reuse the factorization for every
-    # step inside the chunk
-    make_operator = function ()
-        m, res, rhs = equations_primal(simcase, prob, uh_lin, :unsteady)
-        return TransientLinearFEOperator((res, m), rhs, X, Y; constant_forms=(true, true))
-    end
-
-    # advance the frozen linearization to the latest velocity state
-    refresh! = function (_step, state)
-        xh_state = FEFunction(X(t0), state)
-        copyto!(get_free_dof_values(uh_lin), get_free_dof_values(first(xh_state)))
-    end
-
-    createpvd(filename) do pvd
-        pvd[t0] = createvtk(Ω, joinpath(res_path, "$(filename)_0.vtu");
-            nsubcells=order, cellfields=["uh" => uh0, "ph" => ph0])
-
-        on_step! = function (idx, t, xhtn)
-            uh, ph = xhtn
-            push!(UH, copy(uh.free_values))
-            push!(PH, copy(ph.free_values))
-
-            if vtu_interval > 0 && mod(idx, vtu_interval) == 0
-                pvd[t] = createvtk(Ω, joinpath(res_path, "$(filename)_$t.vtu");
-                    nsubcells=order, cellfields=["uh" => uh, "ph" => ph])
-            end
-        end
-
-        march_frozen_theta(make_operator, lsolver, X, xh0, t0, tF, dt, θ, matrix_freq_update;
-            on_step! = on_step!, refresh! = refresh!, label = "Primal")
-    end
-
-    avg_UH, avg_PH = time_average_fields(UH, PH, time_window, dt, t0)
-    uh0.free_values .= avg_UH
-    ph0.free_values .= avg_PH
-
-    return (; uh=uh0, ph=ph0, history=(; UH, PH))
-end
 
 """
     time_average_fields(UH, PH, time_window, dt, t0)
 
-Average the snapshot vectors `UH`, `PH` over the steps whose time lies in `time_window`.
+Average the snapshot vectors `UH`, `PH` over the steps whose time lies in
+`time_window`, snapshot `k` being at `t0 + (k-1)·dt`. The unsteady adjoint averages
+its own fields with it.
 """
 function time_average_fields(UH, PH, time_window, dt::Float64, t0::Float64)
     t_lo, t_hi = time_window

@@ -68,7 +68,9 @@ meshinfo = AirfoilMesh(DomainInfo(dimension=2, AoA=AoA, C=3.0, L=3.0, elements=:
 meshp = MeshParameters((1,1), 2, meshinfo)
 exportp = ExportParameters(vtu_interval=1, printinitial=true,printmodel=true,name_tags=["airfoil"], fieldexport=[["uh","ph","friction"]])
 
-solverp = SolverParameters(θ=1.0, matrix_freq_update=4) 
+# SegregatedVMSSolver solves the primal: svms_petsc_options() are PETSc options of its
+# velocity and pressure solves that work on these meshes (its defaults do not converge)
+solverp = SolverParameters(θ=1.0, matrix_freq_update=4, petsc_options=svms_petsc_options())
 
 simparams = SimulationParameters(timep,physicalp,solverp,exportp)
 
@@ -85,13 +87,15 @@ end
 ```
 
 Now we define the adjoint solver, where there are many customizable options, see `AdjSolver` in `src/ParametersAdj/ParamsCore.jl`.
-VA's own solver settings (linear backend, unsteady adjoint chunk length, Picard loop of the steady primal) are an `AdjointSolverParameters`:
+VA's own solver settings (linear backend, unsteady adjoint chunk length, Picard loop of the steady primal) are an `AdjointSolverParameters`.
+The primal of every design is SegregatedVMSSolver's (`AdjSolver(primal = :svms)`, the default), warm-started from the previous design's fields; `primal = :picard` is VA's own steady primal, kept to verify gradients.
 ```julia
 adj_solver = AdjSolver(δ=0.0001, solverp=AdjointSolverParameters(linear_backend=:cpu))
 
 ```
 
-Then, we solve the problem. `(:unsteady, :steady)` means that the primal flow is solved as `unsteady` and the adjoint is solve as `steady`.
+Then, we solve the problem. `(:unsteady, :steady)` means that the primal flow is solved as `unsteady`, and averaged over the time window, and the adjoint is solved as `steady` about that mean flow. `(:unsteady, :unsteady)` marches the adjoint backward over every time step of the primal. The adjoint needs the primal's time steps, so `(:steady, :unsteady)` is refused.
+Each design writes its mesh and SegregatedVMSSolver's output (field files, logs, surface data) to `results/design_<k>/`, with a summary of plain values (`summary.jld2`: the airfoil, the weights, the objective, the gradient, and Cp and Cf on each side), and one line to `results/history.csv`. Load the summaries in the REPL with `load_design("results", k)` or `load_designs("results")`; `summary_airfoil(r)` gives the airfoil to replot.
 
 ```julia
 adjoint_airfoil_problem = AdjointProblem( rbfd,airfoil_case,adj_solver, (:unsteady, :steady), J )

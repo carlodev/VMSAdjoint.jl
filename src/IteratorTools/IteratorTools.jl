@@ -11,6 +11,11 @@ using VMSAdjoint.Interfaces
 using VMSAdjoint.IncompressibleSolvers
 using VMSAdjoint.IncompressibleSolvers: create_primal_spaces, solve_inc_primal_steady
 using NLopt
+using HDF5: HDF5, h5open, create_group
+using JLD2: JLD2, jldopen
+using SHA: sha1
+import AirfoilGmsh, SegregatedVMSSolver   # their versions, in design.h5 and the summaries
+using SegregatedVMSSolver.ReadAirfoilResults: SurfaceData, airfoil_surface, time_steps, airfoil_coefficients
 
 using ForwardDiff
 
@@ -38,11 +43,21 @@ export penalty_gradient
 export mesh_motion_gradient
 include("Sensitivity.jl")
 
+export load_design
+export load_designs
+export summary_airfoil
+include("DesignSummary.jl")
+
 export solve_adjoint_optimization
 include("NLOptLoop.jl")
 
 export finite_difference_analysis
 include("FDTools.jl")
+
+export primal_job
+export adjoint_job
+export read_design_file
+include("DesignJobs.jl")
 
 
 

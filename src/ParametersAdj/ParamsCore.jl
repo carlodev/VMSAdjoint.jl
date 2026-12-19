@@ -90,8 +90,8 @@ primal, on one mesh; built by `AdjFEProblem(model, simcase)`.
 
 - `model`: the mesh.
 - `V`, `Q`: the adjoint test spaces, with the adjoint boundary conditions:
-  velocity Dirichlet on `airfoil`, `outlet` and `limits` (`limits`: the y
-  component only, as VA's primal), pressure Dirichlet on `inlet`. The trial
+  velocity Dirichlet on `airfoil`, `outlet` and `limits` (every component, as
+  SVMS's primal), pressure Dirichlet on `inlet`. The trial
   spaces are built per solve, because the airfoil value -dJ/d[CD, CL] changes
   from one adjoint to the next.
 - `Ω`, `dΩ`: the volume triangulation and its measure, of quadrature degree
@@ -273,6 +273,10 @@ mesh motion. The solver settings are `solverp`, an
 - `mesh_stiffening` is the exponent χ of the cell-wise mesh stiffness
   `(V_max/V_cell)^χ` of the mesh motion; raise it if boundary-layer cells
   distort, lower it towards 0 for a plain harmonic extension.
+- `primal`: the primal solver of the optimization and of the finite differences:
+  `:svms`, SVMS (the production primal, phase 4, steady or unsteady; its solver
+  options are the case's `SolverParameters`), or `:picard`, VA's steady coupled
+  primal (verification only). See `solve_primal`.
 
 Every perturbed and updated airfoil deforms a baseline mesh: the gradient and the
 finite differences see meshes of identical topology, which differ only by the
@@ -287,7 +291,9 @@ deformed mesh fails the quality check (`design_model`).
     opt_alg::Symbol = :LD_LBFGS
     mesh_stiffening::Float64 = 1.0
     solverp::AdjointSolverParameters = AdjointSolverParameters()
+    primal::Symbol = :svms
     @assert mesh_stiffening >= 0.0 "mesh_stiffening (χ) must be non-negative"
+    @assert primal in (:svms, :picard) "primal must be :svms or :picard, got :$primal"
 end
 
 
@@ -310,6 +316,12 @@ struct AdjointProblem{TD<:AirfoilDesign,TC<:VelocityBoundaryCase,TJ<:Function}
                 throw(ArgumentError("Invalid timesol: $timesol. Must be :steady, :unsteady"))
             end
         end
+        timesol == (:steady, :unsteady) && throw(ArgumentError(
+            "timesol = (:steady, :unsteady): the unsteady adjoint marches on the primal's snapshots, which a steady " *
+            "primal does not have. Use (:unsteady, :unsteady), or (:unsteady, :steady) for the steady adjoint on " *
+            "the time-averaged flow"))
+        timesol[1] === :unsteady && solver.primal === :picard && throw(ArgumentError(
+            "VA's Picard primal is steady only: an unsteady primal needs AdjSolver(primal = :svms)"))
 
         new{TD,TC,TJ}(adesign, vbcase, solver, timesol, J)
     end

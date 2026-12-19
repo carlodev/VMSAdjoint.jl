@@ -5,10 +5,11 @@ using Gridap.Algebra
 using Test
 
 using GridapSolvers
+import GridapPETSc
 using VMSAdjoint.IncompressibleSolvers: ConstantInTime, time_average_fields,
-    full_mask, wall_normal_mask, boundary_vector, set_free_values!,
+    boundary_vector, set_free_values!,
     linear_solver, SolverContext, schur_biform
-using VMSAdjoint.IncompressibleSolvers: picard_stalled
+using VMSAdjoint.IncompressibleSolvers: picard_stalled, picard_status
 
 @testset "VMSAdjoint.jl" begin
 
@@ -19,10 +20,6 @@ using VMSAdjoint.IncompressibleSolvers: picard_stalled
     end
 
     @testset "Dirichlet helpers" begin
-        @test full_mask(2) == (true, true)
-        @test full_mask(3) == (true, true, true)
-        @test wall_normal_mask(2) == (false, true)
-        @test wall_normal_mask(3) == (false, true, false)
         # 2-component adjoint BC zero-padded to the spanwise direction
         @test boundary_vector([1.5, -2.0], 2) == VectorValue(1.5, -2.0)
         @test boundary_vector([1.5, -2.0], 3) == VectorValue(1.5, -2.0, 0.0)
@@ -115,12 +112,42 @@ using VMSAdjoint.IncompressibleSolvers: picard_stalled
         @test !picard_stalled(fill(1.0, 5), p)       # not before more sweeps than the window
         @test picard_stalled([1.0, 0.1, 0.09, 0.11, 0.08, 0.1, 0.095], p)   # best 0.08 ≥ 0.5 · 0.1
         @test !picard_stalled([1.0, 0.1, 0.09, 0.11, 0.08, 0.1, 0.04], p)   # best 0.04 < 0.5 · 0.1
+
+        # how the loop ends: at the tolerance, or at a stall, which below 1e-8 is round-off
+        p = PicardParameters(tol=1e-10, stall_window=3, stall_ratio=0.5)
+        @test picard_status([1.0, 1e-3, 1e-11], p) === :converged
+        @test picard_status([1.0, 1e-3, 1e-5], p) === :running
+        @test picard_status([1.0, 1e-2, 2e-2, 1.5e-2, 1.2e-2], p) === :stalled
+        @test picard_status([1.0, 1e-9, 2e-9, 1.5e-9, 1.2e-9], p) === :converged
     end
 
     @testset "AdjSolver options" begin
         @test AdjSolver().bounds == (;)          # AirfoilTools' default_bounds
         @test AdjSolver(mesh_stiffening=2.0).mesh_stiffening == 2.0
         @test_throws Exception AdjSolver(mesh_stiffening=-1.0)
+        @test AdjSolver().primal === :svms       # the production primal (phase 4)
+        @test AdjSolver(primal=:picard).primal === :picard
+        @test_throws Exception AdjSolver(primal=:other)
+    end
+
+    @testset "PETSc session per design" begin
+        model = CartesianDiscreteModel((0, 1, 0, 1), (4, 4))
+        V = TestFESpace(model, ReferenceFE(lagrangian, Float64, 1); dirichlet_tags="boundary")
+        dΩ = Measure(Triangulation(model), 2)
+        A = assemble_matrix((u, v) -> ∫(∇(u) ⋅ ∇(v))dΩ, V, V)
+        setup() = numerical_setup(symbolic_setup(linear_solver(:petsc), A), A)   # a KSP and its matrix
+        left = with_petsc(AdjointSolverParameters(linear_backend=:petsc); stage="a test session") do
+            ns = setup()
+            # still referenced: reported, and the run goes on
+            @test_logs (:warn, r"2 PETSc objects are still alive after a stage") check_petsc_objects("a stage")
+            GridapPETSc.Finalize(ns)
+            GridapPETSc.Finalize(ns.B)
+            n_destroyed = petsc_objects_left()
+            setup()   # not kept: the garbage collection destroys it
+            n_destroyed, petsc_objects_left()
+        end
+        @test left == (0, 0)
+        @test !GridapPETSc.Initialized()   # finalized at the end of the session
     end
 
     @testset "design parameters" begin
@@ -180,6 +207,23 @@ using VMSAdjoint.IncompressibleSolvers: picard_stalled
 
     @testset "transient solve" begin
         include("transient_solve.jl")
+    end
+
+    # SVMS as the primal: the transfer of its fields, a steady and an unsteady run
+    @testset "SVMS primal" begin
+        include("svms_primal.jl")
+    end
+
+    # The per-design summary: written and read back for every design type
+    @testset "design summary" begin
+        include("design_summary.jl")
+    end
+
+    # The separate-job mode: SVMS's primal and VA's adjoint as two jobs, through
+    # the files, give the gradient of one design of the optimization, and the
+    # summaries of the loop. The unsteady part with VMSADJOINT_FULL_TESTS=1.
+    @testset "separate jobs" begin
+        include("design_jobs.jl")
     end
 
     # The steady workflow runs end to end: mesh, primal, adjoint, gradient.

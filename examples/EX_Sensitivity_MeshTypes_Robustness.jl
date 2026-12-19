@@ -30,19 +30,12 @@ rbfd = RBFDesign(RBFGeometry(ControlPoints(control_px, control_px),
 # ---------------------------------------------------------------------------
 AoA = 2.5
 h = 0.005   # node spacing on the airfoil of the hybrid mesh, beyond x = 0.07
-surface_nodes(x, y) = (k = findall(≥(0.07), x); round(Int, sum(hypot.(diff(x[k]), diff(y[k]))) / h) + 1)
-
-meshes = [
-    "structured_quad" => AirfoilMesh(DomainInfo(dimension=2, AoA=AoA, C=8.0, L=8.0, elements=:quad),
-        DomainMeshDivisions(inlet=DomainDivision(25, 1.0), vertical=DomainDivision(20, 1.15),
-            shear=DomainDivision(25, 1.1), airfoil_top=DomainDivision(60, 1.0),
-            airfoil_bottom=DomainDivision(35, 1.0)),
-        BoundaryLayer(H_levels=0.35, N_levels=50, G=1.15); folder="MeshFiles_structured_quad"),
-    "hybrid_tri" => AirfoilMesh(DomainInfo(dimension=2, AoA=AoA, C=3.0, L=3.0, elements=:tri, hybrid=true),
-        DomainMeshDivisions(airfoil_top=DomainDivision(surface_nodes(ap0.xu, ap0.yu), 1.0),
-            airfoil_bottom=DomainDivision(surface_nodes(ap0.xl, ap0.yl), 1.0)),
-        BoundaryLayer(H_levels=0.01, N_levels=24, G=1.12), HybridSizes(); folder="MeshFiles_hybrid_tri"),
-]
+surface_nodes(x, y) = (k=findall(≥(0.07), x); round(Int, sum(hypot.(diff(x[k]), diff(y[k]))) / h) + 1)
+meshinfo = AirfoilMesh(DomainInfo(dimension=2, AoA=AoA, C=8.0, L=8.0, elements=:tri),
+    DomainMeshDivisions(inlet=DomainDivision(25, 1.0), vertical=DomainDivision(20, 1.15),
+        shear=DomainDivision(25, 1.1), airfoil_top=DomainDivision(60, 1.0),
+        airfoil_bottom=DomainDivision(35, 1.0)),
+    BoundaryLayer(H_levels=0.35, N_levels=50, G=1.15); folder="MeshFiles_structured_quad")
 
 # ---------------------------------------------------------------------------
 # Flow and solver parameters (shared by both meshes)
@@ -50,13 +43,14 @@ meshes = [
 sprob = StabilizedProblem(VMS(2))
 physicalp = PhysicalParameters(Re=1000, u_in=[1.0, 0.0])
 timep = TimeParameters(dt=0.05, tF=19.0, time_window=(10.0, 13.0))   # see test/reference/README.md
-solverp = SolverParameters(θ=1.0, matrix_freq_update=4)
+solverp = SolverParameters(θ=1.0, matrix_freq_update=4, petsc_options=svms_petsc_options())   # SVMS's solves
 exportp = ExportParameters(vtu_interval=0, printinitial=false, printmodel=false,
     name_tags=["airfoil"], fieldexport=[["uh", "ph"]])
 
 # Solve mode: (primal, adjoint).
-#   (:steady,   :steady)   -> fast; exact for this attached, steady flow.
-#   (:unsteady, :unsteady) -> time-accurate gradient. The unsteady adjoint builds the
+#   (:steady,   :steady)   -> fast; exact for this attached, steady flow. The primal
+#                             is VA's steady Picard primal.
+#   (:unsteady, :unsteady) -> time-accurate gradient, on SVMS's unsteady primal. The unsteady adjoint builds the
 #                             time-averaged wall-shear correlation ⟨(∂v_t/∂n)(∂ψ_t/∂n)⟩,
 #                             keeping the primal–adjoint covariance term (Srinath &
 #                             Mittal, JCP 2010) that a product of time averages drops.
@@ -72,23 +66,27 @@ thick_penalty = ThickPenalty()   # zero on a 12 % thick airfoil
 # Gradient on each mesh: mesh, primal, adjoint, then one integral over the sides
 # of the airfoil per design parameter, of AirfoilTools' surface velocity
 # ---------------------------------------------------------------------------
-gradients = map(meshes) do (tag, meshinfo)
-    case = Airfoil(MeshParameters((1, 1), 2, meshinfo),
-        SimulationParameters(timep, physicalp, solverp, exportp), sprob)
-    am = AirfoilModel(rbfd, case)   # meshed with AirfoilGmsh, in meshinfo.folder
+case = Airfoil(MeshParameters((1, 1), 2, meshinfo),
+    SimulationParameters(timep, physicalp, solverp, exportp), sprob)
+am = AirfoilModel(rbfd, case)   # meshed with AirfoilGmsh, in meshinfo.folder
 
-    primal = solve_inc_primal(am, case, "primal_$tag", timesol[1])
-    (; uh, ph) = primal
-    _, CDCL = obj_fun(am, case, uh, ph, thick_penalty, J)
+primal = solve_primal(am, case, timesol[1]; primal= :picard, dir="primal_"*"structured_quad")
+(; uh, ph) = primal
 
-    adjoint = solve_inc_adj(am, case, -dJobj_fun(J, CDCL), "adj_$tag", timesol[2], uh, ph;
-        history=get(primal, :history, nothing))
-    wall_shear_corr = get(adjoint, :wall_shear_corr, nothing)
+_, CDCL = obj_fun(am, case, uh, ph, thick_penalty, J)
 
-    grad = compute_gradient(am, rbfd, case, uh, adjoint.ϕu; wall_shear_corr) .+ penalty_gradient(rbfd, thick_penalty)
-    @info "$tag: CD = $(CDCL[1]), CL = $(CDCL[2]), $(num_cells(am.problem.model)) cells"
-    tag => grad
-end
+adjoint = solve_inc_adj(am, case, -dJobj_fun(J, CDCL), "adj_"*"structured_quad", :steady, uh, ph;
+    history=get(primal, :history, nothing))
+    
+wall_shear_corr = get(adjoint, :wall_shear_corr, nothing)
+
+grad = compute_gradient(am, rbfd, case, uh, adjoint.ϕu; wall_shear_corr) 
+
+
+plot(grad)
+
+@info "structured_quad"*": CD = $(CDCL[1]), CL = $(CDCL[2]), $(num_cells(am.problem.model)) cells"
+
 
 # The two meshes agree to the discretization error: the largest difference,
 # relative to the largest component of the gradient
