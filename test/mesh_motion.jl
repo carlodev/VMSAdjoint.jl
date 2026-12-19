@@ -2,7 +2,10 @@
 #
 # The mesh-motion tests run on a synthetic square domain whose boundary edges are
 # relabelled with the airfoil-case tag names, so the mesh-motion operator can be
-# exercised without generating an airfoil mesh (test/meshes.jl deforms one).
+# exercised without generating an airfoil mesh (test/meshes.jl deforms one). The
+# models are distributed (VA's parts, one per MPI process), as every model of VA
+# is; the solves run in a PETSc session, as in a design. On several processes,
+# test/mpi/mpi_checks.jl compares them with one process.
 
 using Gridap
 using Gridap.Geometry
@@ -10,9 +13,12 @@ using Gridap.FESpaces
 using AirfoilTools
 using Gridap.Geometry: get_node_coordinates, num_nodes, get_cell_node_ids, get_grid
 using LinearAlgebra: norm
+using GridapDistributed: local_views, get_cell_gids
+using PartitionedArrays: getany, own_values
+using VMSAdjoint: with_petsc, AdjointSolverParameters, global_max, global_sum
 using VMSAdjoint.Interfaces: MeshQualityError, side_displacement, design_velocity, mesh_motion_cache,
-    solve_mesh_displacement, deform_model, cell_signed_areas,
-    node_ordered_dofs_check, stiffening_field
+    solve_mesh_displacement, deform_model, stiffening_field, distribute_model, node_displacements,
+    corner_jacobians
 
 "Square model with the airfoil-case boundary tags mapped onto its four edges."
 function tagged_square(n::Int=6)
@@ -115,15 +121,8 @@ end
     @test v3(VectorValue(p3[1], p3[2], 0.0)) == v3(VectorValue(p3[1], p3[2], 0.7))
 end
 
-@testset "node/DOF layout" begin
-    model = tagged_square()
-    VV1 = FESpace(model, ReferenceFE(lagrangian, VectorValue{2,Float64}, 1); conformity=:H1)
-    # the check returns the node count when the layout is node-major
-    @test node_ordered_dofs_check(model, VV1, 2) == num_nodes(model)
-end
-
 @testset "stiffening_field" begin
-    model = tagged_square()
+    model = distribute_model(tagged_square())
     Ω = Triangulation(model)
     dΩ = Measure(Ω, 2)
     # uniform mesh -> uniform stiffness = 1 everywhere
@@ -146,38 +145,51 @@ function sided_square(n::Int=8)
     return model
 end
 
-"The displacement of the mesh nodes on the tag `tag` (its vertices), with their coordinates: `(x, d)` pairs."
+"""
+The displacement of the nodes on the tag `tag` (its vertices) of every part of the distributed `model`, with
+their coordinates: `(x, d)` pairs, from the cell values of `dh` (`node_displacements`).
+"""
 function tag_node_displacements(model, dh, tag)
-    disp = reshape(get_free_dof_values(dh), 2, :)
-    X, node = get_node_coordinates(model), Gridap.Geometry.get_vertex_node(model)
-    vs = findall(Gridap.Geometry.get_face_mask(get_face_labeling(model), tag, 0))
-    return [(X[node[v]], VectorValue(disp[1, node[v]], disp[2, node[v]])) for v in vs]
+    pairs = map(local_views(model), local_views(dh)) do m, dhl
+        disp = node_displacements(m, dhl, 2)
+        X, node = get_node_coordinates(m), Gridap.Geometry.get_vertex_node(m)
+        vs = findall(Gridap.Geometry.get_face_mask(get_face_labeling(m), tag, 0))
+        [(X[node[v]], VectorValue(disp[1, node[v]], disp[2, node[v]])) for v in vs]
+    end
+    return getany(pairs)
 end
+
+"The largest absolute free value of `fh` over every rank."
+max_abs_free(fh) = global_max(maximum(abs, getany(own_values(get_free_dof_values(fh))); init=0.0))
 
 # nonzero inside every edge of the unit square, zero at its corners
 edge_bump(x) = x[1] * (1 - x[1]) + x[2] * (1 - x[2])
 
+const MESH_SOLVERP = AdjointSolverParameters()
+
 @testset "mesh motion solve" begin
     # one callable for every moving tag (here the one side `airfoil`)
-    model = tagged_square(8)
+    model = distribute_model(tagged_square(8))
     cache = mesh_motion_cache(model, 2)
     @test cache.moving_tags == ["airfoil"]
     disp(x) = VectorValue(0.03 * edge_bump(x), 0.0)
-    dh = solve_mesh_displacement(cache, disp, 2)
+    dh = with_petsc(() -> solve_mesh_displacement(cache, disp, 2), MESH_SOLVERP; stage="the mesh motion test")
     on_airfoil = tag_node_displacements(model, dh, "airfoil")
     @test !isempty(on_airfoil) && all(d ≈ disp(x) for (x, d) in on_airfoil)     # the Dirichlet data
     @test all(iszero(d) for (_, d) in tag_node_displacements(model, dh, "inlet"))  # the far field stays
     # a harmonic extension cannot exceed its boundary data (maximum principle)
-    @test maximum(abs, get_free_dof_values(dh)) <= 0.03 * 0.25 + 1e-10
+    @test max_abs_free(dh) <= 0.03 * 0.25 + 1e-10
+    # the solve needs the design's PETSc session
+    @test_throws ErrorException solve_mesh_displacement(cache, disp, 2)
 end
 
 @testset "mesh motion solve, data per side tag" begin
-    model = sided_square(8)
+    model = distribute_model(sided_square(8))
     cache = mesh_motion_cache(model, 2)
     @test cache.moving_tags == ["airfoil_top", "airfoil_bottom"]   # the side tags of the model
     data = Dict("airfoil_top" => x -> VectorValue(0.03 * edge_bump(x), 0.0),
                 "airfoil_bottom" => x -> VectorValue(0.0, -0.02 * edge_bump(x)))
-    dh = solve_mesh_displacement(cache, data, 2)
+    dh = with_petsc(() -> solve_mesh_displacement(cache, data, 2), MESH_SOLVERP; stage="the mesh motion test")
     for (tag, f) in data
         nodes = tag_node_displacements(model, dh, tag)
         @test !isempty(nodes) && all(d ≈ f(x) for (x, d) in nodes)   # each side moves with its own data
@@ -185,60 +197,53 @@ end
     for tag in ("inlet", "outlet")
         @test all(iszero(d) for (_, d) in tag_node_displacements(model, dh, tag))
     end
-    @test_throws KeyError solve_mesh_displacement(cache, Dict("airfoil_top" => data["airfoil_top"]), 2)
+    @test_throws KeyError with_petsc(MESH_SOLVERP) do
+        solve_mesh_displacement(cache, Dict("airfoil_top" => data["airfoil_top"]), 2)
+    end
 end
 
+"The order-1 vector field `f` on the distributed `model`: exact for an affine `f`."
+p1_field(model, f) = interpolate(f, FESpace(model, ReferenceFE(lagrangian, VectorValue{2,Float64}, 1); conformity=:H1))
+
 @testset "deform_model" begin
-    model = tagged_square(6)
-    grid = get_grid(model)
-    coords0 = copy(get_node_coordinates(grid))
+    model = distribute_model(tagged_square(6))
 
-    VV1 = FESpace(model, ReferenceFE(lagrangian, VectorValue{2,Float64}, 1); conformity=:H1)
-
-    # a prescribed nodal field must land on exactly the nodes it names: this is
-    # the end-to-end check of the node-major DOF assumption
-    shift = [VectorValue(0.001 * n, -0.002 * n) for n in 1:length(coords0)]
-    free = zeros(2 * length(coords0))
-    for n in eachindex(shift)
-        free[2*(n-1)+1] = shift[n][1]
-        free[2*(n-1)+2] = shift[n][2]
+    # an affine field lands on every node of every part (ghost cells included),
+    # from the cell values: no assumption on the DOF numbering
+    shift(x) = VectorValue(0.01 * x[1] + 0.002 * x[2], -0.02 * x[2] + 0.001)
+    model1 = deform_model(model, p1_field(model, shift), 2)
+    moved = map(local_views(model), local_views(model1)) do m0, m1
+        X0, X1 = get_node_coordinates(get_grid(m0)), get_node_coordinates(get_grid(m1))
+        all(X1[n] ≈ X0[n] + shift(X0[n]) for n in eachindex(X0)) &&
+            get_node_coordinates(m1) == X1[Gridap.Geometry.get_vertex_node(m1)]   # the topology's vertices too
     end
-    dh = FEFunction(VV1, free)
+    @test getany(moved)
 
-    model1 = deform_model(model, dh, 2)
-    coords1 = get_node_coordinates(get_grid(model1))
-    @test all(coords1[n] ≈ coords0[n] + shift[n] for n in eachindex(coords0))
+    # topology, cell types, labels and cell partition are the baseline's
+    same = map(local_views(model), local_views(model1)) do m0, m1
+        get_cell_node_ids(get_grid(m1)) == get_cell_node_ids(get_grid(m0)) && num_cells(m1) == num_cells(m0) &&
+            num_nodes(m1) == num_nodes(m0) && get_face_labeling(m1) === get_face_labeling(m0) &&
+            Gridap.Geometry.get_faces(get_grid_topology(m1), 1, 0) === Gridap.Geometry.get_faces(get_grid_topology(m0), 1, 0)
+    end
+    @test getany(same)
+    @test get_cell_gids(model1) === get_cell_gids(model)
 
-    # topology, cell types and labels are shared with the baseline
-    @test get_cell_node_ids(get_grid(model1)) == get_cell_node_ids(grid)
-    @test num_cells(model1) == num_cells(model)
-    @test num_nodes(model1) == num_nodes(model)
+    # a rigid translation leaves every cell volume and corner Jacobian unchanged
+    model_r = deform_model(model, p1_field(model, x -> VectorValue(0.01, 0.02)), 2)
+    vols(m) = getany(map(mm -> get_cell_measure(Triangulation(mm)), local_views(m)))
+    @test vols(model_r) ≈ vols(model)
+    @test getany(map(corner_jacobians, local_views(model_r))) ≈ getany(map(corner_jacobians, local_views(model)))
 
-    # a rigid translation leaves every cell area unchanged
-    dh_rigid = FEFunction(VV1, repeat([0.01, 0.02], length(coords0)))
-    a0 = cell_signed_areas(model)
-    a1 = cell_signed_areas(deform_model(model, dh_rigid, 2))
-    @test a0 ≈ a1
+    # the deformed model carries FE spaces and integrals: its area is the image of the square's
+    Ω1 = Triangulation(model1)
+    @test sum(∫(1.0)Measure(Ω1, 2)) ≈ (1 + 0.01) * (1 - 0.02) rtol = 1e-12
 end
 
 @testset "deform_model rejects invalid meshes" begin
-    model = tagged_square(4)
-    VV1 = FESpace(model, ReferenceFE(lagrangian, VectorValue{2,Float64}, 1); conformity=:H1)
-    coords0 = get_node_coordinates(get_grid(model))
-
+    model = distribute_model(tagged_square(4))
     # collapse everything onto a point: cells are destroyed, must not pass
-    free = zeros(2 * length(coords0))
-    for n in eachindex(coords0)
-        free[2*(n-1)+1] = -coords0[n][1]
-        free[2*(n-1)+2] = -coords0[n][2]
-    end
-    @test_throws MeshQualityError deform_model(model, FEFunction(VV1, free), 2)
-
+    @test_throws MeshQualityError deform_model(model, p1_field(model, x -> -x), 2)
     # mirror the mesh through x -> -x: every cell inverts, tangling detection
     # must catch it even though the areas keep their magnitude
-    free_flip = zeros(2 * length(coords0))
-    for n in eachindex(coords0)
-        free_flip[2*(n-1)+1] = -2 * coords0[n][1]
-    end
-    @test_throws MeshQualityError deform_model(model, FEFunction(VV1, free_flip), 2)
+    @test_throws MeshQualityError deform_model(model, p1_field(model, x -> VectorValue(-2x[1], 0.0)), 2)
 end

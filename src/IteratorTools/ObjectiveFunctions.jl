@@ -3,19 +3,6 @@
 #############################################################################
 
 """
-    compute_airfoil_forces(uh, ph, nΓ, dΓ, ν)
-
-Drag and lift over the airfoil boundary, accounting for pressure and viscous
-stresses. `nΓ` must point outward with respect to the body. Dimension-generic:
-drag/lift are the x/y components of the total force (spanwise force is dropped).
-"""
-function compute_airfoil_forces(uh::SingleFieldFEFunction, ph::SingleFieldFEFunction, nΓ::OperationCellField, dΓ::GenericMeasure, ν::Float64)
-    IForce = ∫(-ph ⋅ nΓ + ν * (∇(uh) + transpose(∇(uh))) ⋅ nΓ)dΓ
-    F = sum(IForce)
-    return F[1], F[2]
-end
-
-"""
     force_reference(physicalp or case)
 
 The reference of the force coefficients, `C∞ = ½ c u∞²` (ρ = 1): the dynamic pressure times the chord. The
@@ -27,25 +14,21 @@ force_reference(case::Airfoil) = force_reference(case.simulationp.physicalp)
 """
     compute_airfoil_coefficients(uh, ph, sides, physicalp)
 
-Drag and lift summed over the `sides` of the airfoil (SVMS `WallForce`s, as in
-`AdjFEProblem.sides`), normalized by the dynamic-pressure reference: `(CD, CL)`.
-
-SVMS's `wall_force` computes the same integrals but reduces over the parts of a
-distributed model only, so the serial models of today use
-[`compute_airfoil_forces`](@ref) on each side's measure and normal.
+Collective. Drag and lift summed over the `sides` of the airfoil (SVMS
+`WallForce`s, as in `AdjFEProblem.sides`), normalized by the dynamic-pressure
+reference: `(CD, CL)`, on every rank. The force of each side is SVMS's
+`wall_force`, the pressure and viscous traction integrated over its faces (each
+face once) and summed over the parts; drag and lift are its x and y components
+(the spanwise force of a 3D mesh is dropped).
 """
-function compute_airfoil_coefficients(uh::SingleFieldFEFunction, ph::SingleFieldFEFunction, sides, physicalp::PhysicalParameters)
-    @unpack ν = physicalp
-
+function compute_airfoil_coefficients(uh, ph, sides, physicalp::PhysicalParameters)
     q = force_reference(physicalp)
-
-    forces = [compute_airfoil_forces(uh, ph, w.n_Γ, w.dΓ, ν) for w in values(sides)]
-    D, L = sum(first, forces), sum(last, forces)
-    CD = D / q
-    CL = L / q
-
-    @info "CL = $CL ; CD = $CD"
-
+    F = sum(values(sides)) do w
+        pressure, viscous = wall_force(w, uh, ph)
+        pressure .+ viscous
+    end
+    CD, CL = F[1] / q, F[2] / q
+    @info_main "CL = $CL ; CD = $CD"
     return CD, CL
 end
 
@@ -63,7 +46,7 @@ function obj_fun(am::AirfoilModel, vbcase::Airfoil, uh, ph, thick_penalty::Thick
     thick_pen = thickness_penalty(am, thick_penalty)
     fitnessval = fun([CD, CL])
 
-    @info "fitnessval = $fitnessval ; thickness_penalty = $thick_pen"
+    @info_main "fitnessval = $fitnessval ; thickness_penalty = $thick_pen"
 
     return fitnessval + thick_pen, [CD, CL]
 end

@@ -4,10 +4,14 @@
 #
 # Three backends, selected by `AdjointSolverParameters(linear_backend = ...)`:
 #
-#   :cpu    UMFPACK LU (Gridap `LUSolver`). Direct, serial, robust. Default.
+#   :cpu    UMFPACK LU (Gridap `LUSolver`). Direct and robust. On several ranks
+#           the matrix is gathered on MAIN and factorized there: the exact
+#           verification solve, not the production one. Default.
 #   :petsc  PETSc KSP with the options prefix `adj_`, configured by
-#           `AdjointSolverParameters.petsc_options`. Requires the whole solve
-#           to run inside `with_petsc(solverp) do ... end`.
+#           `AdjointSolverParameters.petsc_options` (default: GMRES with
+#           additive Schwarz, LU on each rank's block; no parallel direct
+#           solver, owner 2026-12-19). Requires the whole solve to run inside
+#           `with_petsc(solverp) do ... end`.
 #   :block  GridapSolvers FGMRES preconditioned by a block-triangular
 #           velocity/pressure splitting with a Cahouet-Chabard pressure Schur
 #           approximation. Serial today, distributed-ready.
@@ -65,8 +69,9 @@ end
 """
     with_petsc(f, solverp::AdjointSolverParameters; stage = "the PETSc session")
 
-Run `f()` in a PETSc session of its own, configured with `solverp.petsc_options`,
-and finalize PETSc after it. The optimization opens one session per design, around
+Run `f()` in a PETSc session of its own, configured with `solverp.petsc_options`
+and `solverp.mesh_petsc_options`, and finalize PETSc after it. Collective: every
+rank calls it. The optimization opens one session per design, around
 the whole design step (mesh motion, SVMS primal, adjoint, gradient), not one per
 solve. Needed around any solve with `linear_backend = :petsc`, and around an SVMS
 primal that should not open and close a session of its own:
@@ -75,9 +80,9 @@ primal that should not open and close a session of its own:
         ...   # one design
     end
 
-VA's solvers read the options with the prefix `adj_` (`-adj_ksp_type ...`), so
-they do not mix with SVMS's `vel_`/`pres_` options, which SVMS adds to the session
-itself.
+VA's solvers read the options with the prefixes `adj_` (adjoint, `-adj_ksp_type ...`)
+and `mesh_` (mesh motion), so they do not mix with SVMS's `vel_`/`pres_` options,
+which SVMS adds to the session itself.
 
 No PETSc object may outlive the session: one still referenced when PETSc is
 finalized keeps its handle, and its finalizer may destroy it later, in another
@@ -85,7 +90,7 @@ session. So `f` returns plain Julia data, and before finalizing,
 [`check_petsc_objects`](@ref) warns if any PETSc object is left.
 """
 function with_petsc(f::Function, solverp::AdjointSolverParameters; stage::AbstractString="the PETSc session")
-    GridapPETSc.Init(args=split(solverp.petsc_options))
+    GridapPETSc.Init(args=split(solverp.petsc_options * " " * solverp.mesh_petsc_options))
     out = f()
     check_petsc_objects(stage)
     GridapPETSc.Finalize()

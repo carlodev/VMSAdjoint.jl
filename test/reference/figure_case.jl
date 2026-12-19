@@ -135,13 +135,18 @@ function run_figure_case(mode::Symbol, workdir; mesh::Symbol=:ag)
         (; uh, ph) = primal
         _, (CD, CL) = obj_fun(am, case, uh, ph, ThickPenalty(active=false), first)
 
-        gradient(bc) = begin
-            # unsteady: the adjoint needs the primal history, and its wall-shear
-            # correlation replaces the product of uh and the adjoint in the gradient
-            adjoint = solve_inc_adj(am, case, bc, mode, uh, ph; history=get(primal, :history, nothing))
-            S = get(adjoint, :wall_shear_corr, nothing)
-            # the figure's parameter: a single bump along the mesh y axis, ±φᵢ on its side tag
-            compute_gradient(am, SingleBumpRBF(rbfd), case, uh, adjoint.ϕu; wall_shear_corr=S)
+        # the figure's parameter: a single bump along the mesh y axis, ±φᵢ on its side tag
+        param = SingleBumpRBF(rbfd)
+        gradient(bc) = if mode === :steady
+            adjoint = solve_inc_adj(am, case, bc, mode, uh, ph)
+            compute_gradient(am, param, case, uh, adjoint.ϕu)
+        else
+            # unsteady: the adjoint reads the primal history from SVMS's snapshots and
+            # accumulates the gradient at each step of the window, which keeps the
+            # primal-adjoint covariance that a product of time averages drops
+            adjoint = solve_inc_adj(am, case, bc, mode, uh, ph; history=primal.history,
+                                    sensitivity=shape_sensitivity(am, param, case))
+            adjoint.gradient
         end
         (; CD, CL, dCD=gradient([-1.0, 0.0]), dCL=gradient([0.0, -1.0]))
     end

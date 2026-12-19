@@ -1,5 +1,5 @@
 #############################################################################
-# Mesh deformation (remeshing-free design updates)
+# Mesh deformation (remeshing-free design updates), on the distributed model
 #############################################################################
 #
 # The optimization needs a mesh for every design update, and the finite
@@ -12,10 +12,12 @@
 #
 #   1. no Gmsh call in the loop;
 #   2. identical topology by construction, so two meshes differ only by the
-#      displacement of the airfoil, not by two independent meshings;
+#      displacement of the airfoil, not by two independent meshings; and the
+#      same cells on every part, so the previous design's per-rank field files
+#      warm-start the next primal;
 #   3. the operator of the mesh-motion problem does not depend on the design,
-#      only its Dirichlet data does, so it is assembled and factorized ONCE
-#      per baseline and reused for every design.
+#      only its Dirichlet data does, so it is assembled ONCE per baseline and
+#      reused for every design.
 #
 # The extension is a stiffened harmonic (Laplace) problem
 #
@@ -29,6 +31,13 @@
 # (`side_displacement`, SurfaceMotion.jl): airfoil_top, airfoil_bottom and
 # airfoil_base move with their own surface, the far field stays.
 #
+# Phase 5: the model is distributed. The matrix is assembled on the distributed
+# model and solved with PETSc (CG and GAMG, prefix `mesh_`), inside the
+# design's PETSc session; no PETSc object is kept between solves (one PETSc
+# session per design). Each part moves the nodes of its local model, ghost
+# cells included, from the cell values of the displacement, and keeps its
+# topology and face labeling.
+#
 # The gradient needs no mesh motion: it reads only the velocity of the surface,
 # which AirfoilTools gives in closed form (`compute_gradient`). The mesh moves
 # once per design update, for the next primal.
@@ -40,7 +49,8 @@
 A deformed mesh failed the quality check of [`deform_model`](@ref): a cell
 tangled, or its volume changed too much. A design update then remeshes the
 design instead (`design_model`); a perturbation for a gradient or a finite
-difference is too large and must be reduced.
+difference is too large and must be reduced. Raised on every rank (the check
+reduces over the ranks first).
 """
 struct MeshQualityError <: Exception
     msg::String
@@ -48,98 +58,72 @@ end
 Base.showerror(io::IO, e::MeshQualityError) = print(io, "MeshQualityError: ", e.msg)
 
 #############################################################################
-# Mesh-motion operator (assembled and factorized once per baseline mesh)
+# Mesh-motion operator (assembled once per baseline mesh)
 #############################################################################
 
 "The far-field groups of an airfoil mesh: the mesh does not move there."
 const FARFIELD_TAGS = ("inlet", "outlet", "limits")
 
-"""
-    MeshMotionCache
+"Options prefix of the PETSc solver of the mesh motion: its options start with `-mesh_` (`AdjointSolverParameters.mesh_petsc_options`)."
+const MESH_PETSC_PREFIX = "mesh_"
 
-Factorized stiffened-Laplacian mesh-motion operator for one baseline mesh, plus
-the spaces needed to apply it. Built by [`mesh_motion_cache`](@ref) and reused
-for every design of that mesh: the matrix is independent of the design, only
-the Dirichlet data changes.
-
-- `Vd`          — test space, Dirichlet on the moving tags and the far field
-- `VV1`         — unconstrained order-1 vector space; its free DOFs are the mesh
-                  nodes, in node order (see [`node_ordered_dofs_check`](@ref))
-- `a`           — the stiffened bilinear form
-- `ns`          — numerical setup (factorization) of the free-free block
-- `n_nodes`     — number of mesh nodes
-- `moving_tags` — the tags whose displacement is given (the sides of the
-                  airfoil), in the order of the Dirichlet data
-"""
-struct MeshMotionCache{TV,TW,TA,TN}
-    Vd::TV
-    VV1::TW
-    a::TA
-    ns::TN
-    n_nodes::Int
-    moving_tags::Vector{String}
+function mesh_kspsetup(ksp)
+    GridapPETSc.@check_error_code GridapPETSc.PETSC.KSPSetOptionsPrefix(ksp[], MESH_PETSC_PREFIX)
+    GridapPETSc.@check_error_code GridapPETSc.PETSC.KSPSetFromOptions(ksp[])
 end
 
 """
-    node_ordered_dofs_check(model, VV1, D)
+    MeshMotionCache
 
-Assert that the free DOFs of the unconstrained order-1 vector Lagrangian space
-`VV1` are laid out as `dof = (node-1)*D + component`, i.e. that
-`reshape(get_free_dof_values(...), D, :)` is exactly the mesh node-coordinate
-array.
+The stiffened-Laplacian mesh-motion operator of one baseline mesh, assembled on
+its distributed model, plus the spaces needed to apply it. Built by
+[`mesh_motion_cache`](@ref) and reused for every design of that mesh: the
+matrix is independent of the design, only the Dirichlet data changes. It holds
+no PETSc object: the solver is set up per solve, in the design's PETSc session.
 
-This layout is what lets the mesh-motion solution be written straight onto the
-mesh nodes with no permutation. It holds for Gridap's Lagrangian spaces, but it
-is an internal convention, so it is verified rather than assumed — the check is
-one pass over the nodes and runs once per baseline mesh.
+- `Vd`          — order-1 vector test space, Dirichlet on the moving tags and
+                  the far field
+- `a`           — the stiffened bilinear form
+- `A`           — its matrix on the homogeneous trial space (a `PSparseMatrix`)
+- `moving_tags` — the tags whose displacement is given (the sides of the
+                  airfoil), in the order of the Dirichlet data
 """
-function node_ordered_dofs_check(model, VV1, D::Int)
-    node_coords = Gridap.Geometry.get_node_coordinates(Gridap.Geometry.get_grid(model))
-    m0 = get_free_dof_values(interpolate_everywhere(x -> x, VV1))
-    length(m0) == D * length(node_coords) || error(
-        "Mesh-motion space has $(length(m0)) DOFs for $(length(node_coords)) nodes in $D dimensions; " *
-        "expected a node-major order-1 Lagrangian layout.")
-    M = reshape(m0, D, :)
-    for (n, xc) in enumerate(node_coords)
-        for c in 1:D
-            isapprox(M[c, n], xc[c]; atol=1e-10) || error(
-                "Gridap DOF ordering is not node-major for this mesh (node $n, component $c): " *
-                "the mesh-motion node update would scatter displacements to the wrong nodes.")
-        end
-    end
-    return length(node_coords)
+struct MeshMotionCache{TV,TA,TM}
+    Vd::TV
+    a::TA
+    A::TM
+    moving_tags::Vector{String}
 end
 
 """
     stiffening_field(Ω, χ)
 
-Cell-wise mesh stiffness `μ = (V_max / V_cell)^χ`: small cells (the boundary
-layer) are stiff and move rigidly with the surface, large far-field cells absorb
-the strain. `χ = 0` gives an unstiffened harmonic extension.
+Collective. Cell-wise mesh stiffness `μ = (V_max / V_cell)^χ` on the distributed
+triangulation `Ω`, `V_max` the largest cell over all parts: small cells (the
+boundary layer) are stiff and move rigidly with the surface, large far-field
+cells absorb the strain. `χ = 0` gives an unstiffened harmonic extension.
 """
 function stiffening_field(Ω, χ::Float64)
-    vols = get_cell_measure(Ω)
-    vmax = maximum(vols)
-    return CellField([(vmax / v)^χ for v in vols], Ω)
+    vols = map(get_cell_measure, local_views(Ω))
+    vmax = global_max(getany(map(v -> maximum(v; init=0.0), vols)))
+    return CellField(map(v -> [(vmax / x)^χ for x in v], vols), Ω)
 end
 
 """
-    mesh_motion_cache(model, D, χ=1.0; moving_tags=side_tags(model), solver=LUSolver())
+    mesh_motion_cache(model, D, χ=1.0; moving_tags=side_tags(model))
 
-Assemble and factorize the mesh-motion operator of `model`: the displacement is
-given on `moving_tags` (by default the sides of the airfoil, [`side_tags`](@ref))
-and zero on the far field (`inlet`, `outlet`, `limits`). The result is
-independent of any particular design and is meant to be built once per baseline
-mesh and cached in `am.mesh_motion` (see [`mesh_motion_cache!`](@ref)).
+Collective. Assemble the mesh-motion operator of the distributed `model`: the
+displacement is given on `moving_tags` (by default the sides of the airfoil,
+[`side_tags`](@ref)) and zero on the far field (`inlet`, `outlet`, `limits`).
+The result is independent of any particular design and is meant to be built
+once per baseline mesh and cached in `am.mesh_motion` (see
+[`mesh_motion_cache!`](@ref)). No PETSc object: it can outlive the session.
 """
-function mesh_motion_cache(model, D::Int, χ::Float64=1.0; moving_tags=side_tags(model), solver=LUSolver())
+function mesh_motion_cache(model, D::Int, χ::Float64=1.0; moving_tags=side_tags(model))
     moving_tags = String.(collect(moving_tags))
     tags = [moving_tags; collect(FARFIELD_TAGS)]
     reffe1 = ReferenceFE(lagrangian, VectorValue{D,Float64}, 1)
-
     Vd = TestFESpace(model, reffe1, conformity=:H1, dirichlet_tags=tags)
-    VV1 = FESpace(model, reffe1; conformity=:H1)
-    n_nodes = node_ordered_dofs_check(model, VV1, D)
 
     Ω = Triangulation(model)
     dΩ = Measure(Ω, 2)
@@ -147,14 +131,10 @@ function mesh_motion_cache(model, D::Int, χ::Float64=1.0; moving_tags=side_tags
     a(d, w) = ∫(μ * (∇(d) ⊙ ∇(w)))dΩ
 
     # homogeneous trial space: the Dirichlet lifting is applied per design in
-    # `solve_mesh_displacement`, so this matrix (and its factorization) is shared
-    # by every design
-    zero_disp = VectorValue(ntuple(_ -> 0.0, D))
-    U0 = TrialFESpace(Vd, fill(zero_disp, length(tags)))
+    # `solve_mesh_displacements`, so this matrix is shared by every design
+    U0 = TrialFESpace(Vd, fill(zero(VectorValue{D,Float64}), length(tags)))
     A = assemble_matrix(a, U0, Vd)
-    ns = numerical_setup(symbolic_setup(solver, A), A)
-
-    return MeshMotionCache(Vd, VV1, a, ns, n_nodes, moving_tags)
+    return MeshMotionCache(Vd, a, A, moving_tags)
 end
 
 """
@@ -175,171 +155,218 @@ moving_data(cache::MeshMotionCache, data::AbstractDict) = [data[t] for t in cach
 moving_data(cache::MeshMotionCache, data) = fill(data, length(cache.moving_tags))
 
 """
-    solve_mesh_displacement(cache::MeshMotionCache, data, D)
+    solve_mesh_displacements(cache::MeshMotionCache, datas, D) -> Vector of FEFunctions
+    solve_mesh_displacement(cache::MeshMotionCache, data, D) -> FEFunction
 
-Extend the surface displacement into the volume by solving the cached
-stiffened-Laplacian problem. `data` is the displacement of each moving tag of
-`cache` (`cache.moving_tags`), a callable `x -> VectorValue` in the mesh frame:
-a dictionary `tag => f` (one per side of the airfoil, as
-[`deform_airfoil_mesh`](@ref) gives them), or one callable for every moving
-tag. The far field stays.
+Collective; in a PETSc session (`with_petsc`). Extend surface displacements into
+the volume by solving the cached stiffened-Laplacian problem with PETSc (CG and
+GAMG by default, the options of the prefix `mesh_`), one setup for all of
+`datas`. Each `data` is the displacement of each moving tag of `cache`
+(`cache.moving_tags`), a callable `x -> VectorValue` in the mesh frame: a
+dictionary `tag => f` (one per side of the airfoil, as
+[`deform_airfoil_mesh`](@ref) gives them), or one callable for every moving tag.
+The far field stays.
 
-Returns the displacement as an `FEFunction` on the unconstrained space
-`cache.VV1`, so it carries the Dirichlet values too and can be evaluated
-anywhere in Ω, the airfoil included. Only the right-hand side is assembled
-here; the factorization is reused.
+Each displacement is an `FEFunction` of the order-1 space with the Dirichlet
+data, so it can be evaluated anywhere in Ω, the airfoil included. The PETSc
+solver and matrix are destroyed before returning.
 """
-function solve_mesh_displacement(cache::MeshMotionCache, data, D::Int)
-    @unpack Vd, VV1, a, ns = cache
-
-    zero_disp = VectorValue(ntuple(_ -> 0.0, D))
-    Ug = TrialFESpace(Vd, [moving_data(cache, data); fill(zero_disp, length(FARFIELD_TAGS))])
-
-    # dg carries the Dirichlet data with zero free values: A·d_free = -a(dg, ·).
-    # Gridap has no unary minus on a DomainContribution, so the lifting is
-    # assembled first and negated on the vector.
-    dg = FEFunction(Ug, zeros(num_free_dofs(Ug)))
-    b = assemble_vector(w -> a(dg, w), Vd)
-    rmul!(b, -1)
-
-    d_free = similar(b)
-    fill!(d_free, zero(eltype(d_free)))
-    solve!(d_free, ns, b)
-
-    dh = FEFunction(Ug, d_free)
-    return interpolate_everywhere(dh, VV1)
+function solve_mesh_displacements(cache::MeshMotionCache, datas::AbstractVector, D::Int)
+    GridapPETSc.Initialized() || error(
+        "the mesh motion solves with PETSc: run it inside a PETSc session, `with_petsc(solverp) do ... end` " *
+        "(one per design), whose options include AdjointSolverParameters.mesh_petsc_options")
+    (; Vd, a, A) = cache
+    zero_disp = zero(VectorValue{D,Float64})
+    solver = GridapPETSc.PETScLinearSolver(mesh_kspsetup)
+    ns = numerical_setup(symbolic_setup(solver, A), A)
+    dhs = map(datas) do data
+        Ug = TrialFESpace(Vd, [moving_data(cache, data); fill(zero_disp, length(FARFIELD_TAGS))])
+        # dg carries the Dirichlet data with zero free values: A·d_free = -a(dg, ·).
+        # Gridap has no unary minus on a DomainContribution, so the lifting is
+        # assembled first and negated on the vector.
+        dg = FEFunction(Ug, zero_free_values(Ug))
+        b = negate!(assemble_vector(w -> a(dg, w), Vd))
+        x = allocate_in_domain(A)
+        fill!(x, zero(eltype(x)))
+        solve!(x, ns, b)
+        FEFunction(Ug, x)
+    end
+    GridapPETSc.Finalize(ns)
+    GridapPETSc.Finalize(ns.B)
+    GridapPETSc.@check_error_code GridapPETSc.PETSC.PetscObjectRegisterDestroyAll()
+    return dhs
 end
+
+solve_mesh_displacement(cache::MeshMotionCache, data, D::Int) = only(solve_mesh_displacements(cache, [data], D))
+
+"`-b`, in place: the local values of every part (a distributed vector has no scalar indexing)."
+negate!(b::PVector) = (map(v -> rmul!(v, -1), partition(b)); b)
+negate!(b::AbstractVector) = rmul!(b, -1)
 
 #############################################################################
 # Applying the displacement to the mesh
 #############################################################################
 
 """
-    cell_signed_areas(model)
+    node_displacements(model, dh, D) -> Matrix (D × nodes)
 
-Signed area of every cell of a 2D first-order mesh, from the shoelace formula on
-its vertices. `nothing` for meshes this cannot handle (non-2D, or cell types
-other than TRI/QUAD), in which case [`deform_model`](@ref) falls back to the
-volume-ratio heuristic alone.
-
-Used to detect mesh tangling exactly: a valid deformed mesh has all signed areas
-of the same sign as the baseline.
+The displacement of every node of the serial (local) model `model`, from the cell
+values of the order-1 vector field `dh` on it: each cell writes the values of its
+degrees of freedom to its nodes, through the Lagrangian element's DOF-to-node and
+DOF-to-component maps, so no global DOF numbering is assumed. Dimension-generic;
+the grid must be of order 1 (its nodes are the vertices).
 """
-function cell_signed_areas(model)
-    grid = Gridap.Geometry.get_grid(model)
-    num_cell_dims(grid) == 2 && num_point_dims(grid) == 2 || return nothing
-
-    coords = Gridap.Geometry.get_node_coordinates(grid)
-    cell_nodes = Gridap.Geometry.get_cell_node_ids(grid)
-
-    areas = Vector{Float64}(undef, length(cell_nodes))
-    for (c, nodes) in enumerate(cell_nodes)
-        # Gridap orders QUAD nodes tensor-product-wise (00,10,01,11); the
-        # shoelace formula needs them cyclic
-        ring = length(nodes) == 3 ? nodes :
-               length(nodes) == 4 ? nodes[[1, 2, 4, 3]] : return nothing
-        s = 0.0
-        for k in eachindex(ring)
-            p = coords[ring[k]]
-            q = coords[ring[mod1(k + 1, length(ring))]]
-            s += p[1] * q[2] - q[1] * p[2]
-        end
-        areas[c] = 0.5 * s
+function node_displacements(model, dh, D::Int)
+    grid = get_grid(model)
+    cell_nodes = get_cell_node_ids(grid)
+    reffes = get_reffes(grid)
+    maps = map(reffes) do r
+        Gridap.ReferenceFEs.get_order(r) == 1 ||
+            error("the mesh motion needs a mesh of order 1 (nodes at the vertices), got order $(Gridap.ReferenceFEs.get_order(r))")
+        fe = Gridap.ReferenceFEs.LagrangianRefFE(VectorValue{D,Float64}, Gridap.ReferenceFEs.get_polytope(r), 1)
+        (Gridap.ReferenceFEs.get_dof_to_node(fe), Gridap.ReferenceFEs.get_dof_to_comp(fe))
     end
-    return areas
+    ctypes = get_cell_type(grid)
+    cell_vals = get_cell_dof_values(dh)
+    d = zeros(D, num_nodes(grid))
+    cn, cv = Gridap.Arrays.array_cache(cell_nodes), Gridap.Arrays.array_cache(cell_vals)
+    for c in 1:length(cell_nodes)
+        nodes = Gridap.Arrays.getindex!(cn, cell_nodes, c)
+        vals = Gridap.Arrays.getindex!(cv, cell_vals, c)
+        dof_node, dof_comp = maps[ctypes[c]]
+        for j in eachindex(vals)
+            d[dof_comp[j], nodes[dof_node[j]]] = vals[j]
+        end
+    end
+    return d
+end
+
+"""
+    displaced_model(model, d) -> UnstructuredDiscreteModel
+
+The serial (local) model `model` with every node moved by the column of `d` (D ×
+nodes, [`node_displacements`](@ref)): the same cells, reference elements,
+topology (its connectivity tables, so the face numbering and the face labeling
+stay valid) and labels; only the coordinates of the nodes and vertices change.
+"""
+function displaced_model(model, d::AbstractMatrix)
+    D = size(d, 1)
+    grid = get_grid(model)
+    X = get_node_coordinates(grid)
+    size(d, 2) == length(X) || error("displacement of $(size(d, 2)) nodes for a mesh of $(length(X))")
+    new_X = [X[n] + VectorValue(ntuple(k -> d[k, n], D)) for n in eachindex(X)]
+    new_grid = UnstructuredGrid(new_X, get_cell_node_ids(grid), get_reffes(grid), get_cell_type(grid),
+                                OrientationStyle(grid))
+    topo = UnstructuredGridTopology(get_grid_topology(model))
+    new_topo = UnstructuredGridTopology(new_X[get_vertex_node(model)], topo.n_m_to_nface_to_mfaces,
+                                        topo.cell_type, topo.polytopes, topo.orientation_style)
+    return UnstructuredDiscreteModel(new_grid, new_topo, get_face_labeling(model))
 end
 
 """
     deform_model(model, dh, D; min_volume_ratio=0.1, check_tangling=true)
 
-Displace the nodes of `model` by the order-1 displacement field `dh` (as
-returned by [`solve_mesh_displacement`](@ref)) and return the deformed
-`DiscreteModel`. Topology, cell types and the face labeling are shared with the
-baseline, so the deformed model has exactly the same DOF layout — which is what
-makes the DOF-wise mesh velocity `(m1 - m0)/δ` meaningful.
+Collective. Displace the nodes of the distributed `model` by the order-1
+displacement field `dh` (as returned by [`solve_mesh_displacement`](@ref)) and
+return the deformed distributed model. Each part moves the nodes of its local
+model, ghost cells included (`dh` is consistent); topology, cell types, face
+labeling and cell partition are those of the baseline, so the deformed model
+has exactly the same DOF layout on every part.
 
-Mesh validity is checked before the deformed model is returned:
+Mesh validity is checked before the deformed model is returned, over all parts:
 
-- 2D TRI/QUAD meshes: every cell must keep the sign of its signed area
-  (exact tangling detection);
-- always: no cell may shrink below `min_volume_ratio` of its baseline volume,
-  nor grow beyond `1/min_volume_ratio`.
+- every cell must keep the sign of its Jacobian determinant at each of its
+  corners (exact tangling detection for simplices, and folding of
+  quadrilaterals and hexahedra), in 2D and 3D;
+- no cell may shrink below `min_volume_ratio` of its baseline volume, nor grow
+  beyond `1/min_volume_ratio`.
 
-An invalid deformation throws a [`MeshQualityError`](@ref) rather than silently
-producing a garbage sensitivity. If a legitimate design step trips it, the
-displacement is too large for a single extension: reduce the step, or remesh
-(a design update does, `design_model`).
+An invalid deformation throws a [`MeshQualityError`](@ref) on every rank rather
+than silently producing a garbage sensitivity. If a legitimate design step
+trips it, the displacement is too large for a single extension: reduce the
+step, or remesh (a design update does, `design_model`).
 """
-function deform_model(model, dh, D::Int; min_volume_ratio::Float64=0.1, check_tangling::Bool=true)
-    grid = Gridap.Geometry.get_grid(model)
-    node_coords = Gridap.Geometry.get_node_coordinates(grid)
-
-    disp = reshape(get_free_dof_values(dh), D, :)
-    size(disp, 2) == length(node_coords) || error(
-        "Displacement field has $(size(disp,2)) nodes, mesh has $(length(node_coords))")
-
-    new_coords = [node_coords[n] + VectorValue(ntuple(c -> disp[c, n], D))
-                  for n in eachindex(node_coords)]
-
-    new_grid = Gridap.Geometry.UnstructuredGrid(
-        new_coords,
-        Gridap.Geometry.get_cell_node_ids(grid),
-        Gridap.Geometry.get_reffes(grid),
-        Gridap.Geometry.get_cell_type(grid),
-        Gridap.Geometry.OrientationStyle(grid))
-
-    topo = Gridap.Geometry.get_grid_topology(model)
-    new_topo = Gridap.Geometry.UnstructuredGridTopology(
-        new_grid,
-        Gridap.Geometry.get_faces(topo, num_cell_dims(topo), 0),
-        Gridap.Geometry.get_vertex_node(model))
-
-    new_model = Gridap.Geometry.UnstructuredDiscreteModel(
-        new_grid, new_topo, get_face_labeling(model))
-
+function deform_model(model::DistributedDiscreteModel, dh, D::Int; min_volume_ratio::Float64=0.1,
+                      check_tangling::Bool=true)
+    models = map(local_views(model), local_views(dh)) do m, dhl
+        displaced_model(m, node_displacements(m, dhl, D))
+    end
+    new_model = GridapDistributed.GenericDistributedDiscreteModel(models, get_cell_gids(model))
     validate_deformed_model(model, new_model, min_volume_ratio, check_tangling)
-
     return new_model
 end
 
-"Raise if the deformed mesh is tangled or severely distorted relative to the baseline."
-function validate_deformed_model(model0, model1, min_volume_ratio::Float64, check_tangling::Bool)
-    if check_tangling
-        a0 = cell_signed_areas(model0)
-        a1 = cell_signed_areas(model1)
-        if !isnothing(a0) && !isnothing(a1)
-            tangled = findall(i -> sign(a1[i]) != sign(a0[i]), eachindex(a0))
-            isempty(tangled) || throw(MeshQualityError(
-                "Mesh deformation tangled $(length(tangled)) cell(s) (first: cell $(first(tangled))): " *
-                "the surface displacement is too large for a single harmonic extension."))
-        end
-    end
+"""
+    corner_jacobians(model) -> Vector{Vector{Float64}}
 
-    v0 = get_cell_measure(Triangulation(model0))
-    v1 = get_cell_measure(Triangulation(model1))
-    ratios = v1 ./ v0
-    lo, hi = extrema(ratios)
+The determinant of the Jacobian of the geometric map of every cell of the serial
+(local) model `model` at each corner of its reference cell: one value for a
+linear simplex, one per corner for a quadrilateral or a hexahedron. Any
+dimension, any cell type of Gridap. Its sign is the orientation of the cell.
+"""
+function corner_jacobians(model)
+    grid = get_grid(model)
+    corners = [Gridap.ReferenceFEs.get_vertex_coordinates(Gridap.ReferenceFEs.get_polytope(r)) for r in get_reffes(grid)]
+    cell_corners = Gridap.Arrays.CompressedArray(corners, get_cell_type(grid))
+    ∇maps = lazy_map(Gridap.Arrays.Broadcasting(∇), get_cell_map(grid))
+    J = lazy_map(Gridap.Arrays.evaluate, ∇maps, cell_corners)
+    return [map(det, Jc) for Jc in J]
+end
+
+"Raise, on every rank, if the deformed mesh is tangled or severely distorted relative to the baseline."
+function validate_deformed_model(model0, model1, min_volume_ratio::Float64, check_tangling::Bool)
+    stats = map(local_views(model0), local_views(model1), partition(get_cell_gids(model0))) do m0, m1, ids
+        own = own_to_local(ids)
+        ntangled, first_bad = 0, 0
+        if check_tangling
+            j0, j1 = corner_jacobians(m0), corner_jacobians(m1)
+            for c in own
+                # a corner whose determinant changed sign or vanished
+                if any(k -> !(j1[c][k] * j0[c][k] > 0), eachindex(j0[c]))
+                    ntangled += 1
+                    first_bad == 0 && (first_bad = local_to_global(ids)[c])
+                end
+            end
+        end
+        v0 = get_cell_measure(Triangulation(m0))
+        v1 = get_cell_measure(Triangulation(m1))
+        lo, hi = Inf, -Inf
+        for c in own
+            r = v1[c] / v0[c]
+            lo, hi = min(lo, r), max(hi, r)
+        end
+        (ntangled, first_bad, lo, hi)
+    end
+    nt, fb, lo, hi = getany(stats)
+    ntangled, first_bad = global_sum(nt), global_max(fb)
+    lo, hi = global_min(lo), global_max(hi)
+
+    ntangled == 0 || throw(MeshQualityError(
+        "Mesh deformation tangled $ntangled cell(s) (one of them: cell $first_bad): " *
+        "the surface displacement is too large for a single harmonic extension."))
     (lo >= min_volume_ratio && hi <= 1 / min_volume_ratio) || throw(MeshQualityError(
         "Mesh deformation distorted cell volumes by a factor in [$(round(lo, digits=4)), " *
         "$(round(hi, digits=4))], outside the accepted " *
         "[$min_volume_ratio, $(1/min_volume_ratio)]: reduce the design step or remesh."))
-
     return nothing
 end
 
 #############################################################################
-# Entry point
+# Entry points
 #############################################################################
 
 """
     mesh_displacement(am0, ap1, simcase; from=am0.airfoil, χ=1.0) -> dh
+    mesh_displacements(am0, aps, simcase; from=am0.airfoil, χ=1.0) -> [dh...]
 
-The displacement of the mesh of `am0` that takes its airfoil from `from` to `ap1`
-(`AirfoilPoints`, physical coordinates before the rotation by the angle of attack,
-as `airfoil_points(design)`): each side of the airfoil (its mesh tag) moves with its
-own surface ([`side_displacement`](@ref)), the far field stays, and the
-stiffened-Laplacian extension fills the volume. An `FEFunction` on the order-1
-vector space of the mesh, valid over all of Ω, the airfoil included.
+Collective; in a PETSc session. The displacement of the mesh of `am0` that takes
+its airfoil from `from` to `ap1` (`AirfoilPoints`, physical coordinates before the
+rotation by the angle of attack, as `airfoil_points(design)`): each side of the
+airfoil (its mesh tag) moves with its own surface ([`side_displacement`](@ref)),
+the far field stays, and the stiffened-Laplacian extension fills the volume. An
+`FEFunction` on the order-1 vector space of the mesh, valid over all of Ω, the
+airfoil included. `mesh_displacements` solves for each airfoil of `aps` with one
+setup of the solver.
 
 `from` is the airfoil the mesh is of, unless the displacement is wanted between two
 other airfoils on this mesh (the velocity of a design parameter at another design,
@@ -348,32 +375,37 @@ AirfoilGmsh: a mesh with only `airfoil` throws, since sides never come from
 coordinates.
 
 The mesh-motion operator is cached on `am0` after the first call: every
-displacement of this mesh shares one assembly and one factorization.
+displacement of this mesh shares one assembly.
 """
-function mesh_displacement(am0::AirfoilModel, ap1::AirfoilPoints, simcase::Airfoil;
+function mesh_displacements(am0::AirfoilModel, aps::AbstractVector{<:AirfoilPoints}, simcase::Airfoil;
     from::AirfoilPoints=am0.airfoil, χ::Float64=1.0)
     D = space_dim(simcase)
     D == 2 || throw(ArgumentError(
         "the mesh motion is 2D only until phase 7: on a 3D extruded mesh, the periodic copies of a node " *
-        "must move together and the tangling check needs signed volumes. The surface displacement itself " *
-        "(side_displacement) is dimension-generic."))
+        "must move together. The surface displacement (side_displacement) and the quality check are " *
+        "dimension-generic."))
 
     cache = mesh_motion_cache!(am0, D, χ)
     AoA = angle_of_attack(simcase)
-    data = Dict(tag => side_displacement(from, ap1, tag, AoA, D) for tag in cache.moving_tags)
-    return solve_mesh_displacement(cache, data, D)
+    datas = [Dict(tag => side_displacement(from, ap1, tag, AoA, D) for tag in cache.moving_tags) for ap1 in aps]
+    return solve_mesh_displacements(cache, datas, D)
 end
+
+mesh_displacement(am0::AirfoilModel, ap1::AirfoilPoints, simcase::Airfoil; kwargs...) =
+    only(mesh_displacements(am0, [ap1], simcase; kwargs...))
 
 """
     deform_airfoil_mesh(am0, ap1, simcase; χ=1.0, min_volume_ratio=0.1) -> (model1, dh)
 
-Deform the mesh of `am0` so that its airfoil follows the change from `am0.airfoil`
-to the airfoil `ap1` (`AirfoilPoints`, physical coordinates before the rotation by
-the angle of attack, as `airfoil_points(design)`), with the displacement of each
-side given on its mesh tag ([`mesh_displacement`](@ref)). Returns:
+Collective; in a PETSc session. Deform the mesh of `am0` so that its airfoil follows
+the change from `am0.airfoil` to the airfoil `ap1` (`AirfoilPoints`, physical
+coordinates before the rotation by the angle of attack, as `airfoil_points(design)`),
+with the displacement of each side given on its mesh tag ([`mesh_displacement`](@ref)).
+Returns:
 
-- `model1`: the deformed `DiscreteModel`, topologically identical to the mesh of
-  `am0`, with the same tags; `AirfoilModel(ap1, model1, simcase)` is the model of `ap1`;
+- `model1`: the deformed distributed model, topologically identical to the mesh of
+  `am0`, with the same tags and partition; `AirfoilModel(ap1, model1, simcase)` is the
+  model of `ap1`;
 - `dh`: the displacement, an `FEFunction` valid over all of Ω.
 
 A deformed mesh that fails the quality check throws a [`MeshQualityError`](@ref).

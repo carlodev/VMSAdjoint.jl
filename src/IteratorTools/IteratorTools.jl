@@ -6,6 +6,7 @@ using Gridap.FESpaces
 using Gridap.CellData:OperationCellField, GenericMeasure
 using SegregatedVMSSolver.ParametersDef
 using AirfoilTools
+using VMSAdjoint.Parallel
 using VMSAdjoint.ParametersAdj
 using VMSAdjoint.Interfaces
 using VMSAdjoint.IncompressibleSolvers
@@ -16,6 +17,10 @@ using JLD2: JLD2, jldopen
 using SHA: sha1
 import AirfoilGmsh, SegregatedVMSSolver   # their versions, in design.h5 and the summaries
 using SegregatedVMSSolver.ReadAirfoilResults: SurfaceData, airfoil_surface, time_steps, airfoil_coefficients
+using SegregatedVMSSolver: wall_force
+using GridapDistributed: DistributedDiscreteModel, DistributedMeasure, DistributedDomainContribution, local_views, get_cell_gids
+using PartitionedArrays: getany, partition, own_to_local, own_to_global, local_to_global
+using MPI
 
 using ForwardDiff
 
@@ -38,6 +43,8 @@ include("DesignModels.jl")
 export force_reference
 export SingleBumpRBF
 export compute_sensitivity
+export ShapeSensitivity
+export shape_sensitivity
 export compute_gradient
 export penalty_gradient
 export mesh_motion_gradient

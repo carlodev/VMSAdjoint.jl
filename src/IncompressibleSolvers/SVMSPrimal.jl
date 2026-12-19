@@ -1,15 +1,18 @@
 #############################################################################
-# SVMS as the primal (phase 4)
+# SVMS as the primal (phase 4; distributed since phase 5)
 #############################################################################
 #
-# Per design, the model of the design (the baseline mesh deformed to it) is
-# distributed on one part and given to SVMS (`GivenModel`). SVMS marches the
-# flow and writes its field files; its fields come back on VA's serial spaces,
-# cell by cell, with no interpolation (`serial_fe_function`). VA stays serial
-# until phase 5: one part, on PartitionedArrays' MPI backend with one process.
-# Not the debug backend: it sleeps 0.2 s in every exchange on purpose
-# (PartitionedArrays 0.3.5, debug_array.jl), five of them per SVMS right-hand
-# side, which made a coarse 20-step run take 8 minutes (2026-12-18).
+# Per design, the distributed model of the design (the baseline mesh deformed
+# to it, on VA's parts, one per MPI process) is given to SVMS (`GivenModel`).
+# SVMS marches the flow and writes its per-rank field files; its fields come
+# back on its own spaces of that model, which VA's adjoint uses as they are.
+# The unsteady adjoint reads the snapshots from the files, one at a time
+# (`PrimalHistory`).
+#
+# Always PartitionedArrays' MPI backend, never the debug one: it sleeps 0.2 s
+# in every exchange on purpose (PartitionedArrays 0.3.5, debug_array.jl), five
+# of them per SVMS right-hand side, which made a coarse 20-step run take 8
+# minutes (2026-12-18).
 #
 # SVMS fixes the whole velocity on `limits` (`create_boundary_conditions` of an
 # `Airfoil`); VA's adjoint and its steady verification primal do the same.
@@ -20,22 +23,29 @@
 
 PETSc options of SVMS's velocity and pressure solves that work on VA's airfoil
 meshes, for `SolverParameters(petsc_options = svms_petsc_options())`: GMRES
-preconditioned by block Jacobi, with an LU factorization of each block. On one
-process (VA until phase 5) the block is the whole matrix, so each solve is direct,
-in one iteration. SVMS's default options (GMRES with GAMG, rtol 1e-10) do not
-converge on these meshes: every velocity solve stopped at 10 000 iterations on the
-coarse case of the tests (2026-12-18). The local PETSc build has no parallel LU,
-so a plain `-pc_type lu` fails on the MPI backend's matrices.
+preconditioned by additive Schwarz (overlap 1), with an LU factorization of each
+rank's block. On one process the block is the whole matrix, so each solve is
+direct, in one iteration; on several, the LU factorizations stay local (no
+parallel direct solver, owner 2026-12-19). SVMS's default options (GMRES with GAMG,
+rtol 1e-10) do not converge on these meshes: every velocity solve stopped at
+10 000 iterations on the coarse case of the tests (2026-12-18).
+
+On several processes the result depends on the process count through rtol: CD
+and CL of the coarse steady case (10 steps) differed from one process by 5.5e-7
+on two and 1.0e-6 on four; rtol 1e-12 took that to 1.7e-7 on four, for 40 % more
+time (2026-12-19), so rtol stays 1e-10.
 """
 svms_petsc_options() =
-    "-vel_ksp_type gmres -vel_ksp_rtol 1e-10 -vel_pc_type bjacobi -vel_sub_pc_type lu " *
-    "-pres_ksp_type gmres -pres_ksp_rtol 1e-10 -pres_pc_type bjacobi -pres_sub_pc_type lu -ksp_atol 0.0"
+    "-vel_ksp_type gmres -vel_ksp_rtol 1e-10 -vel_ksp_atol 0.0 -vel_pc_type asm -vel_pc_asm_overlap 1 " *
+    "-vel_sub_pc_type lu " *
+    "-pres_ksp_type gmres -pres_ksp_rtol 1e-10 -pres_ksp_atol 0.0 -pres_pc_type asm -pres_pc_asm_overlap 1 " *
+    "-pres_sub_pc_type lu"
 
 """
     svms_case(simcase, dmodel; dir, warm_start = "", snapshots = false) -> Airfoil
 
 The SVMS case of a design: `simcase` on the distributed model `dmodel`
-(`GivenModel`), with every output of SVMS in the folder `dir`: the field files in
+(`GivenModel`, one part per MPI process), with every output of SVMS in the folder `dir`: the field files in
 `dir/fields`, the logs, the `.vtu` files, the surface export and the checkpoints
 in their own subfolders. The time, physical, turbulence and solver parameters and
 the stabilization are those of `simcase`.
@@ -56,7 +66,7 @@ function svms_case(simcase::Airfoil, dmodel; dir::AbstractString, warm_start::Ab
     D = space_dim(simcase)
     sp = simcase.simulationp
     (; t0, tF) = sp.timep
-    name_tags, fieldexport = airfoil_surface_export(sp.exportp, side_tags_of(dmodel))
+    name_tags, fieldexport = airfoil_surface_export(sp.exportp, side_tags(dmodel))
     exportp = ExportParameters(sp.exportp;
         log_dir=joinpath(dir, "Log"), save_sim_dir=joinpath(dir, "vtu"), surface_dir=joinpath(dir, "surface"),
         checkpoint_dir=joinpath(dir, "checkpoint"), fields_dir=joinpath(dir, "fields"),
@@ -66,13 +76,10 @@ function svms_case(simcase::Airfoil, dmodel; dir::AbstractString, warm_start::Ab
     u_in = sp.physicalp.u_in
     initialp = isempty(warm_start) ? InitialParameters(u0=[u_in; zeros(3 - length(u_in))]) :
                InitialParameters(fields=String(warm_start))
-    meshp = MeshParameters(ntuple(_ -> 1, D), D, GivenModel(dmodel))
+    meshp = MeshParameters(length(local_views(dmodel)), D, GivenModel(dmodel))
     simulationp = SimulationParameters(sp.timep, sp.physicalp, sp.turbulencep, sp.solverp, exportp, initialp)
     return Airfoil(meshp, simulationp, simcase.sprob)
 end
-
-"The side tags of the airfoil in the distributed model `dmodel` (`side_tags`, from its face labeling)."
-side_tags_of(dmodel) = side_tags(getany(local_views(dmodel)))
 
 """
     airfoil_surface_export(exportp, sides) -> (name_tags, fieldexport)
@@ -100,77 +107,31 @@ function airfoil_surface_export(exportp, sides)
 end
 
 """
-    check_serial_cells(dmodel, smodel)
-
-Error unless the one-part model `dmodel` has the cells of the serial model `smodel`
-in the same order, which `serial_fe_function` relies on. `distribute_serial_model`
-on one part keeps them: its local cells are all the cells, in their order.
-"""
-function check_serial_cells(dmodel, smodel)
-    cells = getany(map(local_to_global, partition(get_cell_gids(dmodel))))
-    length(local_views(dmodel)) == 1 && cells == 1:num_cells(smodel) ||
-        error("the distributed model is not the serial model on one part, in the same cell order")
-    return nothing
-end
-
-"""
-    serial_fe_function(fh, U) -> FEFunction of U
-
-The FE function `fh` of a one-part distributed FE space, on the serial space `U` of
-the same mesh (in the same cell order, `check_serial_cells`) and of the same
-reference element. The cell values of `fh` are gathered into the free and the
-Dirichlet values of `U`: exact, with no interpolation, and the Dirichlet values are
-those of `fh`.
-"""
-function serial_fe_function(fh, U)
-    cell_vals = getany(map(get_cell_dof_values, local_views(fh)))
-    length(cell_vals) == num_cells(get_triangulation(U)) ||
-        error("serial_fe_function: $(length(cell_vals)) cells against $(num_cells(get_triangulation(U)))")
-    fv, dv = Gridap.FESpaces.gather_free_and_dirichlet_values(U, cell_vals)
-    return FEFunction(U, fv, dv)
-end
-
-"""
-    primal_trial_spaces(model, simcase) -> (U, P)
-
-VA's serial trial spaces of the primal on `model`, with SVMS's boundary values of an
-`Airfoil` without synthetic eddies: `u_in` on `inlet` and `limits`, 0 on `airfoil`,
-and the pressure 0 on `outlet`.
-"""
-function primal_trial_spaces(model, simcase::Airfoil)
-    D = space_dim(simcase)
-    V, Q = create_primal_spaces(model, simcase)
-    u_in = VectorValue(physical_params(simcase).u_in...)
-    return TrialFESpace(V, [u_in, u_in, zero(VectorValue{D,Float64})]), TrialFESpace(Q, [0.0])
-end
-
-"""
     solve_svms_primal(am, simcase, mode; dir, warm_start = "") -> (; uh, ph, fields_dir, history)
 
-The primal of the design `am`, solved by SVMS (phase 4): `simcase` on the model of
-`am`, distributed on one part, marched from `t0` to `tF`. Every output of SVMS is in
-the folder `dir` (see [`svms_case`](@ref)); its field files, `fields_dir`, can
+The primal of the design `am`, solved by SVMS: `simcase` on the distributed model of
+`am` (`GivenModel`, VA's parts), marched from `t0` to `tF`. Every output of SVMS is
+in the folder `dir` (see [`svms_case`](@ref)); its field files, `fields_dir`, can
 warm-start the next design (`warm_start`), whose mesh is this one deformed: the
-same partition.
+same partition. Collective.
 
 - `mode = :steady`: `uh`, `ph` are the time averages over `time_window` when the
   case has one, otherwise the fields at `tF`: the flow the steady adjoint is
   linearized about. `history` is `nothing`.
 - `mode = :unsteady`: `uh`, `ph` are the time averages over `time_window`, and
-  `history = (; UH, PH)` the free values of the velocity and the pressure at every
-  time step `t0:dt:tF`, the initial state first: the in-RAM snapshots of the
-  unsteady adjoint (`solve_inc_adj`), read from SVMS's snapshot files. The adjoint
-  needs `PH` only with the primal's VMS2 term.
+  `history` the [`PrimalHistory`](@ref) of the run: the velocity and the pressure at
+  every time step `t0:dt:tF`, read from SVMS's snapshot files when the unsteady
+  adjoint asks for them (`solve_inc_adj`), never all in memory.
 
-The fields are on VA's serial spaces of the mesh of `am` (`primal_trial_spaces`),
-transferred cell by cell from SVMS's (`serial_fe_function`).
+The fields are SVMS's own, on its spaces of the model of `am`: the adjoint, on the
+same model, uses them as they are.
 
 The run uses the PETSc session open around it (one per design, `with_petsc`); with
 none, SVMS opens and finalizes its own.
 """
 function solve_svms_primal(am::AirfoilModel, simcase::Airfoil, mode::Symbol; dir::AbstractString,
                            warm_start::AbstractString="")
-    return svms_primal_on_one_part(am, simcase, mode; dir, warm_start) do problem, case
+    return svms_primal(am, simcase, mode; dir, warm_start) do problem, case
         _, _, fields = solve_case(problem, case)
         time_params(simcase).time_average ? (fields.uh_avg, fields.ph_avg) : (fields.uh, fields.ph)
     end
@@ -182,9 +143,9 @@ end
 The primal of the design `am` that SVMS already solved, in an earlier job, with
 `solve_svms_primal(am, simcase, mode; dir, warm_start)`: the same result, read from
 SVMS's field files in `dir` instead of computed. The model of `am` must be the
-mesh of that run (the separate-job mode recomputes it, `adjoint_job`), and
-`warm_start` the same folder, which must still exist for `mode = :unsteady` (the
-history starts from its final fields).
+mesh of that run (the separate-job mode recomputes it, `adjoint_job`), on the same
+number of ranks, and `warm_start` the same folder, which must still exist for
+`mode = :unsteady` (the history starts from its final fields). Collective.
 
 The files must be of `simcase` (`check_fields_case`) and on the same partition
 (SVMS's `read_fields`); the steady fields are the time averages when the case has a
@@ -192,7 +153,7 @@ The files must be of `simcase` (`check_fields_case`) and on the same partition
 """
 function read_svms_primal(am::AirfoilModel, simcase::Airfoil, mode::Symbol; dir::AbstractString,
                           warm_start::AbstractString="")
-    return svms_primal_on_one_part(am, simcase, mode; dir, warm_start) do problem, case
+    return svms_primal(am, simcase, mode; dir, warm_start) do problem, case
         fields_dir = export_params(case).fields_dir
         info = read_fields_info(fields_dir)
         check_fields_case(info, simcase, fields_dir)
@@ -203,29 +164,22 @@ function read_svms_primal(am::AirfoilModel, simcase::Airfoil, mode::Symbol; dir:
 end
 
 # The common part of solve_svms_primal and read_svms_primal: the SVMS case of the
-# design on one part, `fields(problem, case) -> (uh, ph)` on SVMS's spaces, then
-# those fields and, unsteady, the snapshot history, on VA's serial spaces.
-function svms_primal_on_one_part(fields::Function, am::AirfoilModel, simcase::Airfoil, mode::Symbol;
-                                 dir::AbstractString, warm_start::AbstractString)
+# design on VA's parts, `fields(problem, case) -> (uh, ph)` on SVMS's spaces, and,
+# unsteady, the snapshot history.
+function svms_primal(fields::Function, am::AirfoilModel, simcase::Airfoil, mode::Symbol;
+                     dir::AbstractString, warm_start::AbstractString)
     mode in (:steady, :unsteady) || throw(ArgumentError("mode must be :steady or :unsteady, got :$mode"))
     mode === :unsteady && !time_params(simcase).time_average &&
         throw(ArgumentError("the unsteady primal needs a time_window (TimeParameters) to average over"))
-    MPI.Initialized() && MPI.Comm_size(MPI.COMM_WORLD) > 1 &&
-        error("VMSAdjoint is serial until phase 5: run it on one process, not $(MPI.Comm_size(MPI.COMM_WORLD))")
-    smodel = am.problem.model
-    U, P = primal_trial_spaces(smodel, simcase)
-    return with_mpi() do distribute
-        parts = distribute(LinearIndices((1,)))
-        dmodel = distribute_serial_model(parts, smodel)
-        check_serial_cells(dmodel, smodel)
-        case = svms_case(simcase, dmodel; dir, warm_start, snapshots=mode === :unsteady)
-        problem = setup_case(case, distribute)
-        uh_d, ph_d = fields(problem, case)
-        uh, ph = serial_fe_function(uh_d, U), serial_fe_function(ph_d, P)
-        fields_dir = export_params(case).fields_dir
-        history = mode === :unsteady ? snapshot_history(fields_dir, problem, U, P, simcase; warm_start) : nothing
-        (; uh, ph, fields_dir, history)
-    end
+    model = am.problem.model
+    parts = va_parts()
+    case = svms_case(simcase, model; dir, warm_start, snapshots=mode === :unsteady)
+    # SVMS's distribute(LinearIndices((nparts,))): VA's parts, those of the model
+    problem = setup_case(case, _ -> parts)
+    uh, ph = fields(problem, case)
+    fields_dir = export_params(case).fields_dir
+    history = mode === :unsteady ? PrimalHistory(fields_dir, problem, simcase; warm_start) : nothing
+    return (; uh, ph, fields_dir, history)
 end
 
 """
@@ -252,32 +206,46 @@ function check_fields_case(info::AbstractDict, simcase::Airfoil, dir::AbstractSt
 end
 
 """
-    snapshot_history(fields_dir, problem, U, P, simcase; warm_start) -> (; UH, PH)
+    PrimalHistory(fields_dir, problem, simcase; warm_start = "")
 
-The velocity and the pressure at every time step `t0:dt:tF` of the SVMS run whose
-field files are in `fields_dir`, as free values of VA's serial spaces `U` and `P`:
-the initial state (the free stream and a zero pressure, or the final fields of
-`warm_start`), then SVMS's snapshots. Checks that the snapshots are at those times.
+The velocity and the pressure of an unsteady SVMS run at every time step
+`t0:dt:tF`, for the unsteady adjoint: `h[j]` (collective) is `(uh, ph)` at
+`t0 + (j - 1)·dt`, on SVMS's spaces of `problem`, read when asked for. `h[1]` is the
+initial state: the free stream and a zero pressure, or the final fields of
+`warm_start`; `h[j]`, `j ≥ 2`, is SVMS's snapshot `j - 1` (`FieldSeries`), from its
+per-rank files. `length(h)` time steps. Nothing is kept in memory but the initial
+state: the adjoint reads a snapshot per step and drops it.
+
+Checks that the snapshots are at every time step from `t0 + dt` to `tF`.
 """
-function snapshot_history(fields_dir, problem, U, P, simcase::Airfoil; warm_start::AbstractString)
+struct PrimalHistory{S,U,P}
+    series::S
+    u0::U
+    p0::P
+end
+
+function PrimalHistory(fields_dir::AbstractString, problem, simcase::Airfoil; warm_start::AbstractString="")
     (; t0, dt, tF) = time_params(simcase)
     series = FieldSeries(fields_dir, problem)
     times = t0 .+ dt .* (1:length(series))
     length(series) == length(t0+dt:dt:tF) && isapprox(series.times, times; rtol=0, atol=1e-9 * max(1.0, abs(tF))) ||
         error("the snapshots in $fields_dir are not at every time step from t0 + dt to tF")
     u0, p0 = if isempty(warm_start)
-        interpolate(VectorValue(physical_params(simcase).u_in...), U), interpolate(0.0, P)
+        interpolate(VectorValue(physical_params(simcase).u_in...), problem.U(t0)), interpolate(0.0, problem.P(t0))
     else
-        uw, pw = read_fields(warm_start, problem; which=:final, t=t0)
-        serial_fe_function(uw, U), serial_fe_function(pw, P)
+        read_fields(warm_start, problem; which=:final, t=t0)
     end
-    UH, PH = [copy(get_free_dof_values(u0))], [copy(get_free_dof_values(p0))]
-    for k in eachindex(series.times)
-        uk, pk = series[k]
-        push!(UH, copy(get_free_dof_values(serial_fe_function(uk, U))))
-        push!(PH, copy(get_free_dof_values(serial_fe_function(pk, P))))
-    end
-    return (; UH, PH)
+    return PrimalHistory(series, u0, p0)
+end
+
+Base.length(h::PrimalHistory) = length(h.series) + 1
+Base.firstindex(::PrimalHistory) = 1
+Base.lastindex(h::PrimalHistory) = length(h)
+Base.show(io::IO, h::PrimalHistory) = print(io, "PrimalHistory($(length(h)) time steps, snapshots in $(h.series.dir))")
+
+function Base.getindex(h::PrimalHistory, j::Integer)
+    1 <= j <= length(h) || throw(BoundsError(h, j))
+    return j == 1 ? (h.u0, h.p0) : h.series[j-1]
 end
 
 """
@@ -305,7 +273,7 @@ function solve_primal(am::AirfoilModel, simcase::Airfoil, mode::Symbol; primal::
         mode === :steady || throw(ArgumentError(
             "VA's Picard primal is steady only; the unsteady primal is SVMS's (primal = :svms)"))
         uh0, ph0 = something(warm_start, (nothing, nothing))
-        mkpath(dir)
+        on_main(() -> mkpath(dir))
         p = solve_inc_primal(am, simcase, joinpath(dir, "primal"), :steady; uh0, ph0, solverp)
         return (; p.uh, p.ph, history=nothing,
                 warm=(copy(get_free_dof_values(p.uh)), copy(get_free_dof_values(p.ph))))

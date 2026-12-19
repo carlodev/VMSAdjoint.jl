@@ -52,7 +52,7 @@ perturbation_steps(d::AirfoilDesign, δ::Real) =
 
 The [`AirfoilModel`](@ref) of `adesign` with its parameter `i` moved by `ss`, on the mesh of `am0` deformed to it
 ([`Interfaces.deform_airfoil_mesh`](@ref)), and the displacement `dh` of that deformation: the perturbed designs of
-the finite differences. The mesh-motion operator is factorized once per baseline and reused for every parameter. Too
+the finite differences. Collective, in a PETSc session: the mesh-motion operator is assembled once per baseline and reused for every parameter. Too
 large a step throws a `MeshQualityError`.
 """
 function perturbed_airfoil_model(adesign::AirfoilDesign, i::Integer, ss::Real, am0::AirfoilModel, simcase::Airfoil,
@@ -83,7 +83,7 @@ function design_model(design::AirfoilDesign, baseline::AirfoilModel, simcase::Ai
         e isa MeshQualityError || rethrow()
         remesh || throw(MeshQualityError("$(e.msg). The separate-job mode does not remesh: mesh this design " *
                                          "(mesh_airfoil) and use that .msh as the baseline of the next designs"))
-        @warn "The baseline mesh does not deform to this design, remeshing it as $name ($(e.msg))"
+        @warn_main "The baseline mesh does not deform to this design, remeshing it as $name ($(e.msg))"
         am = AirfoilModel(design, simcase; name)
         return am, am
     end

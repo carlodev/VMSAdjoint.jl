@@ -6,7 +6,7 @@ using Test
 
 using GridapSolvers
 import GridapPETSc
-using VMSAdjoint.IncompressibleSolvers: ConstantInTime, time_average_fields,
+using VMSAdjoint.IncompressibleSolvers: ConstantInTime,
     boundary_vector, set_free_values!,
     linear_solver, SolverContext, schur_biform
 using VMSAdjoint.IncompressibleSolvers: picard_stalled, picard_status
@@ -23,18 +23,6 @@ using VMSAdjoint.IncompressibleSolvers: picard_stalled, picard_status
         # 2-component adjoint BC zero-padded to the spanwise direction
         @test boundary_vector([1.5, -2.0], 2) == VectorValue(1.5, -2.0)
         @test boundary_vector([1.5, -2.0], 3) == VectorValue(1.5, -2.0, 0.0)
-    end
-
-    @testset "time_average_fields" begin
-        # 5 snapshots at t = 0, 0.1, ..., 0.4
-        UH = [fill(Float64(k), 3) for k in 0:4]
-        PH = [fill(Float64(-k), 2) for k in 0:4]
-        avg_u, avg_p = time_average_fields(UH, PH, (0.1, 0.3), 0.1, 0.0)
-        @test avg_u ≈ fill(2.0, 3)  # mean of snapshots 1,2,3
-        @test avg_p ≈ fill(-2.0, 2)
-        # window ↔ snapshot mapping honours t0
-        avg_u, _ = time_average_fields(UH, PH, (1.1, 1.2), 0.1, 1.0)
-        @test avg_u ≈ fill(1.5, 3)
     end
 
     @testset "set_free_values!" begin
@@ -80,8 +68,9 @@ using VMSAdjoint.IncompressibleSolvers: picard_stalled, picard_status
     end
 
     @testset "PETSc backend reads the adj_ options" begin
-        # preonly + LU only if the adj_ prefix is applied; PETSc's default
-        # (GMRES, rtol 1e-5) would not match the LU solution to ≈
+        # GMRES with additive Schwarz and LU blocks, to rtol 1e-12, only if the
+        # adj_ prefix is applied; PETSc's default (GMRES, ILU, rtol 1e-5) would
+        # not match the LU solution to ≈
         model = CartesianDiscreteModel((0, 1, 0, 1), (4, 4))
         V = TestFESpace(model, ReferenceFE(lagrangian, Float64, 1); dirichlet_tags="boundary")
         U = TrialFESpace(V, 0.0)
@@ -98,6 +87,11 @@ using VMSAdjoint.IncompressibleSolvers: picard_stalled, picard_status
         sp = AdjointSolverParameters()
         @test sp.matrix_freq_update == 4 && sp.transient_steps == 10
         @test all(startswith("-adj_"), filter(startswith("-"), split(sp.petsc_options)))
+        @test all(startswith("-mesh_"), filter(startswith("-"), split(sp.mesh_petsc_options)))
+        # no parallel direct solver (owner, 2026-12-19): Krylov methods with local LU blocks or multigrid
+        @test !occursin("mumps", sp.petsc_options * sp.mesh_petsc_options)
+        @test_throws ArgumentError AdjointSolverParameters(petsc_options="-ksp_type cg")         # VA's prefix only
+        @test_throws ArgumentError AdjointSolverParameters(mesh_petsc_options="-adj_ksp_type cg")
         @test_throws ArgumentError AdjointSolverParameters(matrix_freq_update=0)
         @test_throws ArgumentError AdjointSolverParameters(transient_steps=-1)
         @test sp.picard.maxiter == 200 && sp.picard.tol == 1e-6
@@ -128,6 +122,9 @@ using VMSAdjoint.IncompressibleSolvers: picard_stalled, picard_status
         @test AdjSolver().primal === :svms       # the production primal (phase 4)
         @test AdjSolver(primal=:picard).primal === :picard
         @test_throws Exception AdjSolver(primal=:other)
+        s = AdjSolver(xtol_rel=1e-3, ftol_rel=1e-5, maxeval=7)   # NLopt's stopping criteria
+        @test (s.xtol_rel, s.ftol_rel, s.maxeval) == (1e-3, 1e-5, 7)
+        @test_throws Exception AdjSolver(maxeval=0)
     end
 
     @testset "PETSc session per design" begin
@@ -209,7 +206,7 @@ using VMSAdjoint.IncompressibleSolvers: picard_stalled, picard_status
         include("transient_solve.jl")
     end
 
-    # SVMS as the primal: the transfer of its fields, a steady and an unsteady run
+    # SVMS as the primal, on VA's distributed model: a steady and an unsteady run, and the snapshot history
     @testset "SVMS primal" begin
         include("svms_primal.jl")
     end
@@ -229,6 +226,14 @@ using VMSAdjoint.IncompressibleSolvers: picard_stalled, picard_status
     # The steady workflow runs end to end: mesh, primal, adjoint, gradient.
     @testset "steady workflow" begin
         include("steady_workflow.jl")
+    end
+
+    # On several MPI processes (phase 5): one and two processes against each other, with
+    # VMSADJOINT_MPI_TESTS=1 (it launches mpiexec; test/mpi/mpi_checks.jl says what it checks)
+    if get(ENV, "VMSADJOINT_MPI_TESTS", "0") == "1"
+        @testset "one and two MPI processes" begin
+            @test success(`$(Base.julia_cmd()) --startup-file=no --project=$(dirname(@__DIR__)) $(joinpath(@__DIR__, "mpi", "run_mpi_checks.jl"))`)
+        end
     end
 
     # The acceptance test: the gradient of the reference figure (test/reference/README.md)

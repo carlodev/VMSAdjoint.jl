@@ -101,7 +101,7 @@ function march_frozen_theta(make_operator::Function, lsolver, X, xh0,
         reused_msg = reused > 0 ?
                      ", $(reused) reused steps $(round(chunk_time - first_step_time, digits=2))s " *
                      "($(round((chunk_time - first_step_time) / reused, digits=3))s/step)" : ""
-        @info "$label chunk $chunk/$nchunks: steps $first_step..$step " *
+        @info_main "$label chunk $chunk/$nchunks: steps $first_step..$step " *
               "(t $(round(t_start, digits=6)) -> $(round(t_end, digits=6))), " *
               "first step (assembly+factorization+solve) $(round(first_step_time, digits=2))s" *
               reused_msg

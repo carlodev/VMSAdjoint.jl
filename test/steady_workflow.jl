@@ -22,6 +22,7 @@ using Gridap
 using LinearAlgebra: norm
 using Test
 import SegregatedVMSSolver
+using PartitionedArrays: getany, local_values, own_values
 
 # ---------------------------------------------------------------------------
 # Geometry and design: RBF control points on both surfaces
@@ -90,7 +91,7 @@ cd(mktempdir()) do
     # 4. Steady adjoint
     # -----------------------------------------------------------------------
     uhadj, _ = solve_inc_adj(am, airfoil_case, adj_bc, :steady, uh, ph)
-    @test all(isfinite, uhadj.free_values)
+    @test all(isfinite, getany(own_values(get_free_dof_values(uhadj))))
 
     # The adjoint VMS2 term, with the primal's (VMS(1; reynolds_stress = true)),
     # on this flow: the grouped, implicit term is the plain formula
@@ -102,7 +103,8 @@ cd(mktempdir()) do
             StabilizedProblem(VMS(1; reynolds_stress=true)))
         U = TrialFESpace(prob.V, [VectorValue(1.0, 0.0), VectorValue(0.0, 0.0), VectorValue(0.0, 0.0)])
         X, Y = MultiFieldFESpace([U, TrialFESpace(prob.Q, 0.0)]), MultiFieldFESpace([prob.V, prob.Q])
-        matrix(form) = assemble_matrix(form, X, Y)
+        # this rank's block of the distributed matrix (the whole matrix on one rank)
+        matrix(form) = getany(local_values(assemble_matrix(form, X, Y)))
         rel(A, B) = norm(A - B) / norm(B)
 
         A_off = matrix(first(equations_adjoint(airfoil_case, prob, uh, :steady)))
@@ -148,7 +150,10 @@ cd(mktempdir()) do
     # The same gradient through one mesh motion per parameter, (dh·n)/δ: on the
     # same mesh they agree, up to the P1 interpolation of the velocity on this
     # coarse surface (30 + 18 nodes; 3 % in L2 on 2026-12-18)
-    @test grad ≈ mesh_motion_gradient(am, rbfd, airfoil_case, solver, uh, uhadj) rtol = 0.06
+    grad_mm = with_petsc(solver.solverp; stage="the mesh-motion gradient") do
+        mesh_motion_gradient(am, rbfd, airfoil_case, solver, uh, uhadj)
+    end
+    @test grad ≈ grad_mm rtol = 0.06
     @info "Steady workflow: CD = $(CDCL[1]), CL = $(CDCL[2]), J = $fval\n" *
           join(("  dJ/dw[$i] ($(i <= 4 ? "upper" : "lower"), x = $(round(control_px[mod1(i, 4)], digits=2))) = $(grad[i])"
                 for i in 1:Ndes), "\n")

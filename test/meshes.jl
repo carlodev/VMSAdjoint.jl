@@ -9,6 +9,8 @@ using Gridap.Geometry
 using LinearAlgebra: norm
 using SegregatedVMSSolver.ParametersDef
 using Test
+using GridapDistributed: DistributedDiscreteModel, local_views
+using PartitionedArrays: getany
 
 @testset "AirfoilMesh options" begin
     m = AirfoilMesh()
@@ -71,6 +73,7 @@ end
         # points, meshed with AirfoilGmsh
         am = AirfoilModel(ap0, mesh_case)
         model = am.problem.model
+        @test model isa DistributedDiscreteModel   # VA is distributed-only: one part per process
         msh, geo = joinpath("MeshFiles", "airfoil_2D.msh"), joinpath("MeshFiles", "airfoil_2D.geo")
         @test isfile(msh) && isfile(geo)
         @test am.airfoil == ap0                 # the points come from the input, not from the mesh
@@ -120,11 +123,14 @@ end
         # side tag, the far field stays; the topology and the tags are kept
         w = design_parameters(rbfd)
         ap1 = airfoil_points(with_design_parameters(rbfd, w .+ [0.01, 0.0, -0.01, 0.0]))
-        model1, dh = deform_airfoil_mesh(am, ap1, mesh_case)
+        solver = AdjSolver(δ=1e-4)
+        model1, dh = with_petsc(() -> deform_airfoil_mesh(am, ap1, mesh_case), solver.solverp)
         @test mesh_motion_cache!(am, 2).moving_tags == side_tags(model)
-        X0, X1 = Gridap.Geometry.get_node_coordinates(model), Gridap.Geometry.get_node_coordinates(model1)
-        node = Gridap.Geometry.get_vertex_node(model)
-        on_tag(tag) = node[findall(Gridap.Geometry.get_face_mask(get_face_labeling(model), tag, 0))]
+        # this rank's part of the two models (the whole mesh on one process)
+        m0, m1 = getany(local_views(model)), getany(local_views(model1))
+        X0, X1 = Gridap.Geometry.get_node_coordinates(m0), Gridap.Geometry.get_node_coordinates(m1)
+        node = Gridap.Geometry.get_vertex_node(m0)
+        on_tag(tag) = node[findall(Gridap.Geometry.get_face_mask(get_face_labeling(m0), tag, 0))]
         for tag in side_tags(model)
             f = side_displacement(am.airfoil, ap1, tag, AoA, 2)
             @test !isempty(on_tag(tag))
@@ -138,10 +144,9 @@ end
         Vh = FESpace(model, ReferenceFE(lagrangian, VectorValue{2,Float64}, 2))
         uh = interpolate(x -> VectorValue(x[2]^2 + 0.3x[1], x[1] * x[2] - 0.2x[2]), Vh)
         ψh = interpolate(x -> VectorValue(cos(x[1]) * x[2], 1 + x[1]^2), Vh)
-        solver = AdjSolver(δ=1e-4)
         for d in (rbfd, HicksHenneDesign(ap0, [0.3, 0.6], [0.3, 0.6]; t=3), CSTDesign(ap0, 3))
             ga = compute_gradient(am, d, mesh_case, uh, ψh)
-            gm = mesh_motion_gradient(am, d, mesh_case, solver, uh, ψh)
+            gm = with_petsc(() -> mesh_motion_gradient(am, d, mesh_case, solver, uh, ψh), solver.solverp)
             @test ga ≈ gm rtol = 0.05   # P1 interpolation of the velocity on a coarse surface (20 + 12 nodes)
         end
 

@@ -14,7 +14,7 @@ function regularize_airfoil(ad::AirfoilDesign, iter::Int64, regularization::Regu
 end
 
 function regularize_airfoil(ad::AirfoilDesign, fun::Function)
-    println("--- Regularization Airfoil ---")
+    @info_main "Regularizing the airfoil"
     ap = airfoil_points(ad)
     yu_reg = fun(ap.xu, ap.yu) #regularize top points airfoil
     yl_reg = fun(ap.xl, ap.yl) #regularize bottom points airfoil

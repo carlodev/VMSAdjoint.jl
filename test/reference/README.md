@@ -84,7 +84,7 @@ the figure:
 | Discretization | VMS(2), quadratic elements; `dt = 0.05` in the stabilization |
 | Design | RBF, 20 control points per side at `x ∈ [0.05, 0.95]`, `RBF_CP4` with support 0.15. Parameters 1–20 upper, 21–40 lower; +w moves the surface up |
 | Steady | Picard to rel Δ ≤ 1e-6, steady adjoint |
-| Unsteady | backward Euler, `dt = 0.05`, `t ∈ [0, 19]`, matrix rebuilt every 4 steps, averaged over `t ∈ [10, 13]`; the unsteady adjoint marches back from `t = 19`, and its wall-shear correlation is averaged over the same window (below) |
+| Unsteady | backward Euler, `dt = 0.05`, `t ∈ [0, 19]`, matrix rebuilt every 4 steps, averaged over `t ∈ [10, 13]`; the unsteady adjoint marches back from `t = 19`, and the gradient pairs the primal and the adjoint at each step of the same window (below) |
 | Adjoints | one for CD (boundary value `[-1, 0]`), one for CL (`[0, -1]`) |
 | Gradient | the figure's parameter (`SingleBumpRBF`): a single RBF bump φᵢ centred on control point i moves the surface along the mesh y axis; the gradient takes `δβ = ±φᵢ`, the size of that move, not projected on the normal. Since phase 3 it is given on its side tag (`airfoil_top` for parameters 1–20, `airfoil_bottom` for 21–40, nothing on `airfoil_base`) and integrated per side like AirfoilTools' velocities; before, the side was the sign of `n_y` |
 

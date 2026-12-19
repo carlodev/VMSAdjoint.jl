@@ -15,6 +15,7 @@ module VMSAdjoint
 # You should have received a copy of the GNU General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
+include("Parallel.jl")
 include(joinpath("ParametersAdj","ParametersAdj.jl"))
 include(joinpath("Interfaces","Interfaces.jl"))
 include(joinpath("Equations","Equations.jl"))

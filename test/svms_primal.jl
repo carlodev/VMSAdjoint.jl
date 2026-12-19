@@ -1,11 +1,13 @@
 # =============================================================================
-# SVMS as the primal (phase 4), on the coarse case of steady_workflow.jl:
-# - its fields come back on VA's serial spaces exactly (one part, same cells);
+# SVMS as the primal (phase 4; distributed since phase 5), on the coarse case of
+# steady_workflow.jl:
+# - SVMS runs on VA's distributed model itself (GivenModel), and its fields are
+#   on that model;
 # - a steady run: finite fields, SVMS's boundary values are VA's, no PETSc
 #   object outlives the run;
 # - an unsteady run warm-started from it: the snapshot history the unsteady
-#   adjoint reads, from the warm start to tF, and SVMS's time average is VA's
-#   average of that history.
+#   adjoint reads from SVMS's files (PrimalHistory), from the warm start to tF,
+#   and SVMS's time average is the average of that history.
 #
 # Run by Pkg.test(), or on its own:
 #   julia +1.12.6 --startup-file=no --project=. test/svms_primal.jl
@@ -15,8 +17,7 @@ using VMSAdjoint
 using AirfoilTools
 using Gridap
 using SegregatedVMSSolver.ParametersDef
-using SegregatedVMSSolver: distribute_serial_model
-using PartitionedArrays: with_mpi
+using PartitionedArrays: getany, own_values
 using Test
 import VMSAdjoint.IncompressibleSolvers as IS
 
@@ -36,25 +37,16 @@ coarse_case(timep) = Airfoil(MeshParameters((1, 1), 2, meshinfo),
             fieldexport=[["uh", "ph"]])),
     StabilizedProblem(VMS(1)))
 
-free(f) = get_free_dof_values(f)
+"This rank's own free values of the FE function `f` (all of them on one process)."
+own(f) = getany(own_values(get_free_dof_values(f)))
+
+"The squared L2 distance between `uh` and `u` on the boundary faces `tag` of `model`: zero where `uh` is `u`."
+boundary_error(model, uh, u, tag) = (Γ = BoundaryTriangulation(model; tags=tag); sum(∫((uh - u) ⋅ (uh - u))Measure(Γ, 4)))
 
 cd(mktempdir()) do
     steady = coarse_case(TimeParameters(dt=0.05, tF=0.5))
     am = AirfoilModel(rbfd, steady)
-    smodel = am.problem.model
-    U, _ = IS.primal_trial_spaces(smodel, steady)
-
-    @testset "one-part transfer is exact" begin
-        f(x) = VectorValue(x[1]^2 - x[2], x[1] * x[2])
-        with_mpi() do distribute
-            dmodel = distribute_serial_model(distribute(LinearIndices((1,))), smodel)
-            @test isnothing(IS.check_serial_cells(dmodel, smodel))
-            fd = interpolate_everywhere(f, FESpace(dmodel, ReferenceFE(lagrangian, VectorValue{2,Float64}, 1)))
-            fh, ref = IS.serial_fe_function(fd, U), interpolate_everywhere(f, U)
-            @test free(fh) ≈ free(ref) rtol = 1e-14
-            @test fh.dirichlet_values ≈ ref.dirichlet_values rtol = 1e-14
-        end
-    end
+    model = am.problem.model
 
     solverp = AdjointSolverParameters()
     primal = with_petsc(solverp; stage="the steady SVMS run") do
@@ -66,9 +58,14 @@ cd(mktempdir()) do
     @testset "steady run" begin
         @test isfile(joinpath(primal.fields_dir, "info.h5"))
         @test isnothing(primal.history)
-        @test all(isfinite, free(primal.uh)) && all(isfinite, free(primal.ph))
+        # SVMS ran on VA's model: its fields are on it, for the adjoint as they are
+        @test get_background_model(get_triangulation(primal.uh)) === model
+        @test all(isfinite, own(primal.uh)) && all(isfinite, own(primal.ph))
         # SVMS's boundary values are VA's: u_in on inlet and limits, 0 on the airfoil
-        @test primal.uh.dirichlet_values ≈ get_dirichlet_dof_values(U)
+        u_in, zero_u = VectorValue(1.0, 0.0), VectorValue(0.0, 0.0)
+        @test boundary_error(model, primal.uh, u_in, "inlet") < 1e-24
+        @test boundary_error(model, primal.uh, u_in, "limits") < 1e-24
+        @test boundary_error(model, primal.uh, zero_u, "airfoil") < 1e-24
         _, CDCL = obj_fun(am, steady, primal.uh, primal.ph, ThickPenalty(active=false), first)
         @test CDCL[1] > 0
     end
@@ -79,15 +76,17 @@ cd(mktempdir()) do
         run = with_petsc(solverp; stage="the unsteady SVMS run") do
             solve_svms_primal(am, unsteady, :unsteady; dir=joinpath(pwd(), "unsteady"), warm_start=primal.fields_dir)
         end
-        UH = run.history.UH
-        @test length(UH) == 7                              # t = 0, 0.05, ..., 0.3
-        @test UH[1] ≈ free(primal.uh) rtol = 1e-14         # it starts from the steady run's final fields
-        @test length(run.history.PH) == 7
-        @test run.history.PH[1] ≈ free(primal.ph) rtol = 1e-14   # and its pressure
-        @test UH[end] != UH[1]
-        # SVMS's average over the window is VA's average of the history (both ends included)
-        avg, _ = IS.time_average_fields(UH, UH, (0.1, 0.3), dt, 0.0)
-        @test free(run.uh) ≈ avg rtol = 1e-10
+        h = run.history
+        @test h isa PrimalHistory
+        @test length(h) == 7                                   # t = 0, 0.05, ..., 0.3
+        u1, p1 = h[1]
+        @test own(u1) ≈ own(primal.uh) rtol = 1e-14            # it starts from the steady run's final fields
+        @test own(p1) ≈ own(primal.ph) rtol = 1e-14            # and its pressure
+        @test own(first(h[end])) != own(u1)
+        @test_throws BoundsError h[8]
+        # SVMS's average over the window is the average of the history (both ends included: t = 0.1 ... 0.3)
+        avg = sum(own(first(h[j])) for j in 3:7) ./ 5
+        @test own(run.uh) ≈ avg rtol = 1e-10
         # VA's Picard primal is steady only: solve_primal, which the optimization and FD call, says so
         @test_throws ArgumentError solve_primal(am, unsteady, :unsteady; primal=:picard, dir=pwd())
     end

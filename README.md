@@ -143,8 +143,11 @@ integral over the airfoil, the boundary form of the shape derivative
   $\Gamma_s$, its measure and its outward normal $n$ come from
   SegregatedVMSSolver's `WallForce`.
 - $S$ is the product of the tangential wall shear of the primal velocity and
-  of the adjoint velocity (`tangential_normal_derivative`). An unsteady
-  adjoint averages it over the time window.
+  of the adjoint velocity (`tangential_normal_derivative`). The unsteady
+  adjoint averages the integral over the time window, pairing the primal and
+  the adjoint at the same time step (`shape_sensitivity`, passed to
+  `solve_inc_adj`, which returns the gradient): that keeps the covariance of
+  the two fields, which the product of their averages would drop.
 - $C_\infty = \frac{1}{2} c\, u_\infty^2$ is the reference of the force
   coefficients.
 - $V_i$ is the velocity of the airfoil surface when $w_i$ changes: how far,
@@ -203,8 +206,23 @@ https://github.com/carlodev/AirfoilTools.jl#master
  
 They will published soon - they are still under development
 
-## Note
-The package has been developed having in mind the parallelization, which is going to be implemented.
+## Running on several processes
+
+VMSAdjoint is distributed: every model is split over the MPI processes, one
+part per process, and a serial run is one process. Run a script on N processes
+with MPI.jl's `mpiexec`:
+
+    mpiexec -n 4 julia +1.12.6 --startup-file=no --project=. script.jl
+
+SegregatedVMSSolver writes one field file per process, which the adjoint reads
+back on the same partition: a separate adjoint job (`adjoint_job`) runs on as
+many processes as its primal job. Files, Gmsh and logs are handled by the first
+process. The PETSc solves (`AdjointSolverParameters(linear_backend = :petsc)`,
+the mesh motion, SegregatedVMSSolver's solves with `svms_petsc_options()`) are
+Krylov methods with additive Schwarz or multigrid preconditioners, with no
+parallel direct solver; the default `:cpu` backend gathers the adjoint matrix on
+the first process for an exact solve, for verification.
+`test/mpi/run_mpi_checks.jl` compares runs on one and on two processes.
 
 ## Tests
 

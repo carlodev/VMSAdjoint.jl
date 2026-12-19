@@ -72,7 +72,29 @@ cd(mktempdir()) do
         @test rec.baseline_airfoil == airfoil_points(rbfd)
         @test rec.airfoil == airfoil_points(with_design_parameters(rbfd, w)) != rec.baseline_airfoil
         @test haskey(rec.versions, "version_SegregatedVMSSolver")
+        @test rec.nparts == num_ranks()
+        # format 3: the fingerprint of the mesh motion, not a hash of the mesh
+        @test length(rec.mesh_fingerprint) == IT.MESH_FINGERPRINT_SUMS + 1 && rec.mesh_fingerprint[1] > 0
         @test isfile(joinpath(job.fields_dir, "info.h5"))
+    end
+
+    @testset "mesh fingerprint" begin
+        fp = read_design_file(job.design_file).mesh_fingerprint
+        # recomputed: within round-off; another design, 1e-6 away in one weight: far outside
+        fp_again, fp_other = with_petsc(adjp.solver.solverp) do
+            w_other = copy(w)
+            w_other[1] += 1e-6
+            (IT.job_design_model(adjp, w, 1, msh, airfoil_points(rbfd))[3],
+             IT.job_design_model(adjp, w_other, 1, msh, airfoil_points(rbfd))[3])
+        end
+        scale(a, b) = maximum(abs, a .- b) / max(a[1], b[1])
+        @info "mesh fingerprint, relative to its scale: recomputed $(scale(fp_again, fp)), another design " *
+              "$(scale(fp_other, fp)) (tolerance $(IT.MESH_FINGERPRINT_RTOL))"
+        @test IT.fingerprints_match(fp_again, fp)
+        @test !IT.fingerprints_match(fp_other, fp)
+        @test IT.fingerprints_match(zeros(3), zeros(3)) && !IT.fingerprints_match(zeros(length(fp)), fp)
+        @test IT.fingerprint_weight(7, 2, 1, 3) == IT.fingerprint_weight(7, 2, 1, 3) != IT.fingerprint_weight(7, 2, 1, 4)
+        @test all(k -> -1 <= IT.fingerprint_weight(k, 1, 1, 1) < 1, 1:1000)
     end
 
     @testset "steady: the two jobs give the in-process gradient" begin

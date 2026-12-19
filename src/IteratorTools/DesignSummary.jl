@@ -27,7 +27,8 @@
 #
 # AirfoilTools records only the airfoil (owner, 2026-12-18: "I just want to be
 # able to replot the same airfoil"): the design is its type name and w_design,
-# not a rebuildable design. Serial until phase 5, which writes it on MAIN.
+# not a rebuildable design. Written on MAIN only (its callers wrap it in
+# on_main): it reads SVMS's surface export and writes one file.
 #############################################################################
 
 const SUMMARY_FILE = "summary.jld2"
@@ -133,10 +134,11 @@ end
 """
     save_design_summary(file, adjp, d; surface_dir = nothing, kw...)
 
-Write the summary of the design `d` to `file`: [`design_summary`](@ref) with the
-keywords `kw`, and Cp and Cf from SVMS's surface export in `surface_dir` (`nothing`
-for VA's Picard primal, which has none). A failure warns and returns `nothing`: a
-summary never stops an optimization.
+On MAIN only (`f_and_∇f` and `adjoint_job` call it in `on_main`). Write the
+summary of the design `d` to `file`: [`design_summary`](@ref) with the keywords
+`kw`, and Cp and Cf from SVMS's surface export in `surface_dir` (`nothing` for VA's
+Picard primal, which has none). A failure warns and returns `nothing`: a summary
+never stops an optimization.
 """
 function save_design_summary(file::AbstractString, adjp::AdjointProblem, d::AirfoilDesign;
                              surface_dir::Union{Nothing,AbstractString}=nothing, kw...)

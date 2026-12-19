@@ -7,7 +7,8 @@ Every primal is `solver.primal`'s, as in the optimization (`solve_primal`), each
 a PETSc session of its own; the perturbed ones start from the baseline's.
 The design is meshed once with the case's `AirfoilMesh` (`MeshFiles/baseline...`),
 and every perturbed design deforms that mesh, as the adjoint gradient does
-(`perturbed_airfoil_model`). Writes `FD/FD_gradient.csv`.
+(`perturbed_airfoil_model`), in the perturbed primal's PETSc session. MAIN writes
+`FD/FD_gradient.csv`. Collective.
 """
 function finite_difference_analysis(adjoint_airfoil_problem::AdjointProblem; idxs::Vector{Int64}=Int64[])
     @unpack timesol, adesign, J, vbcase, solver= adjoint_airfoil_problem
@@ -16,7 +17,7 @@ function finite_difference_analysis(adjoint_airfoil_problem::AdjointProblem; idx
     tsol = timesol[1]
 
     fddir = "FD"
-    mkpath(fddir)
+    on_main(() -> mkpath(fddir))
 
     airfoil_case = vbcase
     Ndes = length(design_parameters(adesign)) #number of design parameters
@@ -41,7 +42,7 @@ function finite_difference_analysis(adjoint_airfoil_problem::AdjointProblem; idx
     fval_grad = (fval_fd .- fval0)./shiftv
     CLCD_grad= map(CLCDi-> CLCDi .- CLCD0, CLCD_fd) ./shiftv   # [dCD, dCL] per parameter
 
-    write_fd_csv(joinpath(fddir, "FD_gradient.csv"), idxs, shiftv, fval_grad, CLCD_grad)
+    on_main(() -> write_fd_csv(joinpath(fddir, "FD_gradient.csv"), idxs, shiftv, fval_grad, CLCD_grad))
 
 
     return fval_grad, CLCD_grad
@@ -68,7 +69,8 @@ end
 
 Re-solve the primal flow on each perturbed geometry, for the finite-difference
 gradient: `solver.primal`'s primal (`solve_primal`), started from `warm_start` (the
-baseline's, whose mesh every perturbed one deforms), in a PETSc session per primal.
+baseline's, whose mesh every perturbed one deforms), in a PETSc session per
+perturbation (its mesh motion and its primal). Collective.
 
 The perturbed geometries come from [`perturbed_airfoil_model`](@ref), i.e. from
 the *same* code path the adjoint sensitivity uses: both sides of an
@@ -81,7 +83,7 @@ order as the signal (Gmsh's unstructured meshes are not even deterministic).
 function iterate_fd(shift::Vector{Float64}, idxs::Vector{Int64}, adesign::AirfoilDesign, am0::AirfoilModel, airfoil_case::Airfoil,tsol::Symbol,thick_penalty, J::Function, solver::AdjSolver;
                     warm_start=nothing)
     fddir = "FD"
-    mkpath(fddir)
+    on_main(() -> mkpath(fddir))
 
     # sized by the TOTAL number of design parameters: the loop indexes by the
     # design index i ∈ idxs, which may be a non-contiguous subset
@@ -94,11 +96,10 @@ function iterate_fd(shift::Vector{Float64}, idxs::Vector{Int64}, adesign::Airfoi
 
         ss = shift[i]
 
-        println("Perturbation Domain $i")
-
-        am_tmp, _ = perturbed_airfoil_model(adesign, i, ss, am0, airfoil_case, solver)
+        @info_main "Perturbation Domain $i"
 
         fval_fd[i], CLCD_fd[i] = with_petsc(solver.solverp; stage="the primal of perturbation $i") do
+            am_tmp, _ = perturbed_airfoil_model(adesign, i, ss, am0, airfoil_case, solver)
             p = solve_primal(am_tmp, airfoil_case, tsol; primal=solver.primal, dir=joinpath(fddir, "FD_$i"),
                 warm_start, solverp=solver.solverp)
             obj_fun(am_tmp, airfoil_case, p.uh, p.ph, thick_penalty, J)

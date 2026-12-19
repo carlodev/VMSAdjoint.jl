@@ -75,12 +75,11 @@ primal = solve_primal(am, case, timesol[1]; primal= :picard, dir="primal_"*"stru
 
 _, CDCL = obj_fun(am, case, uh, ph, thick_penalty, J)
 
-adjoint = solve_inc_adj(am, case, -dJobj_fun(J, CDCL), "adj_"*"structured_quad", :steady, uh, ph;
-    history=get(primal, :history, nothing))
-    
-wall_shear_corr = get(adjoint, :wall_shear_corr, nothing)
+adjoint = solve_inc_adj(am, case, -dJobj_fun(J, CDCL), "adj_"*"structured_quad", :steady, uh, ph)
 
-grad = compute_gradient(am, rbfd, case, uh, adjoint.ϕu; wall_shear_corr) 
+# steady: one surface integral per parameter (an unsteady adjoint returns adjoint.gradient,
+# with sensitivity = shape_sensitivity(am, rbfd, case))
+grad = compute_gradient(am, rbfd, case, uh, adjoint.ϕu)
 
 
 plot(grad)

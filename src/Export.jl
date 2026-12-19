@@ -1,4 +1,5 @@
 # Bring submodules into scope
+using .Parallel
 using .ParametersAdj
 using .Interfaces
 using .Equations
@@ -6,7 +7,7 @@ using .IncompressibleSolvers
 using .IteratorTools
 
 # Automatically re-export what they export
-for mod in (ParametersAdj, Interfaces, Equations, IncompressibleSolvers, IteratorTools)
+for mod in (Parallel, ParametersAdj, Interfaces, Equations, IncompressibleSolvers, IteratorTools)
     for name in names(mod, all = false, imported = false)
         @eval export $name
     end

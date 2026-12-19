@@ -88,7 +88,8 @@ angle_of_attack(case::VelocityBoundaryCase) = angle_of_attack(mesh_params(case).
 The finite-element setting of VA's adjoint, and of its steady verification
 primal, on one mesh; built by `AdjFEProblem(model, simcase)`.
 
-- `model`: the mesh.
+- `model`: the mesh, a GridapDistributed model (one part per MPI process,
+  `va_parts`): VA is distributed-only (phase 5).
 - `V`, `Q`: the adjoint test spaces, with the adjoint boundary conditions:
   velocity Dirichlet on `airfoil`, `outlet` and `limits` (every component, as
   SVMS's primal), pressure Dirichlet on `inlet`. The trial
@@ -100,9 +101,10 @@ primal, on one mesh; built by `AdjFEProblem(model, simcase)`.
   the mesh only.
 - `sides`: `tag => WallForce(model, tag, order, ν)` (SVMS), one per side of the
   airfoil, from the mesh tags (`side_tags`): `airfoil_top`, `airfoil_bottom`
-  and, on a blunt trailing edge, `airfoil_base`. Their measure `dΓ` and normal
-  `n_Γ` (from the body into the fluid) serve the force integral and the
-  gradient integrals. No code assumes a number of sides.
+  and, on a blunt trailing edge, `airfoil_base`. Their measure `dΓ` (each face
+  once, no ghost faces) and normal `n_Γ` (from the body into the fluid) serve
+  the force integral (SVMS's `wall_force`) and the gradient integrals. No code
+  assumes a number of sides.
 
 Immutable: a new design is a new mesh, hence a new object. It holds no
 solution data: the solvers return their fields, and the callers pass them on.
@@ -127,8 +129,8 @@ The mesh of one airfoil, and VA's finite-element setting on it:
 - `airfoil`: the airfoil the mesh is of: the points of the design (`AirfoilPoints`), in physical coordinates, before
   the rotation by the angle of attack. They come from the design, never from the mesh.
 - `problem`: the [`AdjFEProblem`](@ref) of the mesh: the model, the spaces, the measures and the sides.
-- `mesh_motion`: the mesh-motion operator of the mesh, built on first use (`mesh_motion_cache!`) and shared by every
-  deformation of this mesh.
+- `mesh_motion`: the mesh-motion operator of the mesh (its assembled matrix, no PETSc object), built on first use
+  (`mesh_motion_cache!`) and shared by every deformation of this mesh.
 
 Built by `AirfoilModel(airfoil, case)` (mesh the airfoil with AirfoilGmsh) or `AirfoilModel(airfoil, mesh, case)` (a
 `.geo` or `.msh` file, or a model): see `Interfaces/Meshes.jl`.
@@ -215,22 +217,28 @@ Base.@kwdef struct PicardParameters
 end
 
 """
-    AdjointSolverParameters(; linear_backend=:cpu, petsc_options=..., matrix_freq_update=4,
+    AdjointSolverParameters(; linear_backend=:cpu, petsc_options=default_adjoint_petsc_options(),
+                              mesh_petsc_options=default_mesh_petsc_options(), matrix_freq_update=4,
                               transient_steps=10, picard=PicardParameters())
 
-VA's own solver settings: those of the adjoint, and of VA's primal solvers
-while they remain (the steady one stays as a verification case). SVMS's
-`SolverParameters` goes to the primal only: VA used to read its fields with
-other meanings (`M` as an output interval, `matrix_freq_update` as the Picard
-count, `petsc_options` for the coupled system).
+VA's own solver settings: those of the adjoint, of the mesh motion, and of VA's
+steady verification primal. SVMS's `SolverParameters` goes to the primal only: VA
+used to read its fields with other meanings (`M` as an output interval,
+`matrix_freq_update` as the Picard count, `petsc_options` for the coupled system).
 
-- `linear_backend` selects how VA's linear systems are solved:
-  - `:cpu`   UMFPACK LU (default)
+- `linear_backend` selects how VA's coupled velocity-pressure systems (the adjoint,
+  the Picard primal) are solved:
+  - `:cpu`   UMFPACK LU (default): exact. On several parts PartitionedArrays
+             gathers the matrix on MAIN, so it does not scale: for verification
+             and small cases.
   - `:petsc` PETSc KSP with the options prefix `adj_`, configured by
-             `petsc_options`; the run must be wrapped in `with_petsc(solverp) do ... end`
+             `petsc_options`; it runs inside the design's PETSc session (`with_petsc`)
   - `:block` GridapSolvers FGMRES with a block velocity/pressure preconditioner
-- `petsc_options`: the PETSc options of the `:petsc` backend, every one with
-  the `adj_` prefix.
+- `petsc_options`: the PETSc options of the `:petsc` backend, every one with the
+  `adj_` prefix. Default [`default_adjoint_petsc_options`](@ref): GMRES with ASM and LU
+  sub-blocks, no parallel direct solver (owner, 2026-12-19: no MUMPS).
+- `mesh_petsc_options`: the PETSc options of the mesh motion, every one with the
+  `mesh_` prefix. Default [`default_mesh_petsc_options`](@ref): CG with GAMG.
 - `matrix_freq_update`: the unsteady adjoint's chunk length: its operator is
   rebuilt and refactorized every `matrix_freq_update` steps.
 - `transient_steps`: how many time steps of adjoint start-up transient the
@@ -245,18 +253,72 @@ The time-integration parameter θ is not here: the adjoint reads it from SVMS's
 """
 Base.@kwdef struct AdjointSolverParameters
     linear_backend::Symbol = :cpu
-    petsc_options::String = "-adj_ksp_type preonly -adj_pc_type lu"
+    petsc_options::String = default_adjoint_petsc_options()
+    mesh_petsc_options::String = default_mesh_petsc_options()
     matrix_freq_update::Int = 4
     transient_steps::Int = 10
     picard::PicardParameters = PicardParameters()
-    function AdjointSolverParameters(linear_backend, petsc_options, matrix_freq_update, transient_steps, picard)
+    function AdjointSolverParameters(linear_backend, petsc_options, mesh_petsc_options, matrix_freq_update,
+                                     transient_steps, picard)
         linear_backend in (:cpu, :petsc, :block) ||
             throw(ArgumentError("linear_backend must be one of (:cpu, :petsc, :block), got :$linear_backend"))
         matrix_freq_update >= 1 || throw(ArgumentError("matrix_freq_update must be >= 1, got $matrix_freq_update"))
         transient_steps >= 0 || throw(ArgumentError("transient_steps must be non-negative, got $transient_steps"))
-        new(linear_backend, petsc_options, matrix_freq_update, transient_steps, picard)
+        for (name, opts, prefix) in (("petsc_options", petsc_options, "-adj_"), ("mesh_petsc_options", mesh_petsc_options, "-mesh_"))
+            bad = filter(o -> startswith(o, "-") && !startswith(o, prefix), split(opts))
+            isempty(bad) || throw(ArgumentError("every option of $name starts with $prefix, not $(join(bad, ", "))"))
+        end
+        new(linear_backend, petsc_options, mesh_petsc_options, matrix_freq_update, transient_steps, picard)
     end
 end
+
+"""
+    default_adjoint_petsc_options() -> String
+
+The default PETSc options of VA's `:petsc` backend (prefix `adj_`): GMRES
+preconditioned by the additive Schwarz method with one layer of overlap, and an
+LU factorization of each rank's block (PETSc's own serial LU). On one rank the
+block is the whole matrix: a direct solve, in one iteration. No parallel direct
+solver (owner, 2026-12-19: no MUMPS). The stabilized pressure block (PSPG) is
+nonzero, so the blocks need no pivoting tricks.
+
+Measured on the coarse case of the tests (2026-12-19):
+- GMRES orthogonalizes by modified Gram-Schmidt. With the classical one (PETSc's
+  default) the 200-vector restart lost orthogonality on two ranks (PETSc stopped:
+  the recursion's residual far from the true one); FGMRES, BiCGStab, block Jacobi,
+  an overlap of 2 and right preconditioning, all without modified Gram-Schmidt,
+  did not converge in 3000 iterations. With it: 110 iterations on two ranks.
+- rtol 1e-12, on the preconditioned residual: on four ranks, 159 iterations and
+  the gradient 2.6e-8 from the exact solve (`:cpu`), where rtol 1e-10 took 151
+  iterations and left 1.5e-6.
+
+Phase 6 chooses the scalable solvers of the coupled adjoint. A solve that does
+not converge is an error (`-adj_ksp_error_if_not_converged`).
+"""
+default_adjoint_petsc_options() =
+    "-adj_ksp_type gmres -adj_ksp_gmres_restart 200 -adj_ksp_gmres_modifiedgramschmidt -adj_ksp_rtol 1e-12 " *
+    "-adj_ksp_atol 0.0 -adj_ksp_max_it 2000 -adj_ksp_error_if_not_converged " *
+    "-adj_pc_type asm -adj_pc_asm_overlap 1 -adj_sub_pc_type lu"
+
+"""
+    default_mesh_petsc_options() -> String
+
+The default PETSc options of the mesh motion (prefix `mesh_`): conjugate gradients
+with algebraic multigrid (GAMG) on the stiffened Laplacian, which is symmetric
+positive definite, to a relative residual of 1e-12. A solve that does not converge
+is an error (`-mesh_ksp_error_if_not_converged`).
+
+On several processes GAMG is not bitwise reproducible: its setup assembles the
+coarse operators from contributions of other ranks, which PETSc adds in the order
+they arrive. On four processes, one of five job meshes and one primal–adjoint job
+pair differed in the last bits (2026-12-19). So the separate jobs compare their
+meshes within a tolerance (`mesh_fingerprint`), not bit for bit (owner,
+2026-12-19). Block Jacobi with LU blocks (`-mesh_pc_type bjacobi -mesh_sub_pc_type
+lu`) is reproducible (8 of 8 identical meshes on four processes) but scales worse:
+305 CG iterations against GAMG's 269 on the coarse case of the tests.
+"""
+default_mesh_petsc_options() = "-mesh_ksp_type cg -mesh_pc_type gamg -mesh_ksp_rtol 1e-12 -mesh_ksp_atol 0.0 " *
+                               "-mesh_ksp_max_it 2000 -mesh_ksp_error_if_not_converged"
 
 """
     AdjSolver
@@ -277,6 +339,9 @@ mesh motion. The solver settings are `solverp`, an
   `:svms`, SVMS (the production primal, phase 4, steady or unsteady; its solver
   options are the case's `SolverParameters`), or `:picard`, VA's steady coupled
   primal (verification only). See `solve_primal`.
+- `xtol_rel`, `ftol_rel`, `maxeval`: NLopt's stopping criteria (relative change
+  of the design parameters, relative change of the objective, number of
+  evaluations); the optimization stops at the first one met.
 
 Every perturbed and updated airfoil deforms a baseline mesh: the gradient and the
 finite differences see meshes of identical topology, which differ only by the
@@ -292,7 +357,11 @@ deformed mesh fails the quality check (`design_model`).
     mesh_stiffening::Float64 = 1.0
     solverp::AdjointSolverParameters = AdjointSolverParameters()
     primal::Symbol = :svms
+    xtol_rel::Float64 = 1e-4
+    ftol_rel::Float64 = 1e-6
+    maxeval::Int = 100
     @assert mesh_stiffening >= 0.0 "mesh_stiffening (χ) must be non-negative"
+    @assert maxeval >= 1 "maxeval must be >= 1"
     @assert primal in (:svms, :picard) "primal must be :svms or :picard, got :$primal"
 end
 

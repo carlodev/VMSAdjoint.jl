@@ -109,7 +109,10 @@ function equations_adjoint(simcase::Airfoil, prob::AdjFEProblem, uh, ::Val{:stea
 
     res_adj( (u, p), (v, q)) = ADJBᴳ((u, p), (v, q)) + ADJB_STAB((u, p), (v, q))
     
-    rhs_adj((v,q)) = ∫(VectorValue(zeros(D)...) ⋅ v)dΩ
+    # zero, but on both fields: on several parts, Gridap's linear θ-method sizes its
+    # residual vector from the right-hand side alone, and one without q has no ghost
+    # pressure entries, which the forms then add to (phase 5)
+    rhs_adj((v,q)) = ∫(VectorValue(zeros(D)...) ⋅ v + 0.0 * q)dΩ
 
     return res_adj, rhs_adj
 end

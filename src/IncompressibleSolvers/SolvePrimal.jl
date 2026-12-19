@@ -79,7 +79,7 @@ function set_free_values!(fh, fh0, name::String)
         v .= v0
         return true
     end
-    @warn "Skipping initial values for $name: DOF count changed ($n0 -> $n)"
+    @warn_main "Skipping initial values for $name: DOF count changed ($n0 -> $n)"
     return false
 end
 
@@ -199,17 +199,17 @@ end
 function log_picard(report, picard::PicardParameters)
     (; status, iterations, rel_du, rel_dp) = report
     if status === :converged && max(rel_du, rel_dp) > picard.tol
-        @info "Steady primal converged to round-off in $iterations Picard sweeps: the increments stopped " *
+        @info_main "Steady primal converged to round-off in $iterations Picard sweeps: the increments stopped " *
               "decreasing below $PICARD_ROUNDOFF (rel Δu = $rel_du, rel Δp = $rel_dp, tol $(picard.tol))"
     elseif status === :converged
-        @info "Steady primal converged in $iterations Picard sweeps: rel Δu = $rel_du, rel Δp = $rel_dp (tol $(picard.tol))"
+        @info_main "Steady primal converged in $iterations Picard sweeps: rel Δu = $rel_du, rel Δp = $rel_dp (tol $(picard.tol))"
     elseif status === :stalled
-        @warn "Steady primal: the Picard residual stalled after $iterations sweeps " *
+        @warn_main "Steady primal: the Picard residual stalled after $iterations sweeps " *
               "(rel Δu = $rel_du, rel Δp = $rel_dp, tol $(picard.tol)): the best of the last " *
               "$(picard.stall_window) sweeps is not below $(picard.stall_ratio) times the best before. " *
               "The steady state is likely unstable at this operating point, and more sweeps will not reach it."
     else
-        @warn "Steady primal did not reach the Picard tolerance $(picard.tol) in $iterations sweeps " *
+        @warn_main "Steady primal did not reach the Picard tolerance $(picard.tol) in $iterations sweeps " *
               "(rel Δu = $rel_du, rel Δp = $rel_dp). Raise `PicardParameters(maxiter=...)` if this " *
               "run feeds a gradient comparison."
     end
@@ -251,12 +251,13 @@ function solve_inc_primal_steady(prob::AdjFEProblem, simcase::Airfoil, filename,
     status = :maxiter
     for i in 1:picard.maxiter
         uh_prev, ph_prev = uh, ph
-        @time uh, ph = solve_steady_primal(uh, ph, X, Y, simcase, prob, solver)
+        sweep_time = @elapsed uh, ph = solve_steady_primal(uh, ph, X, Y, simcase, prob, solver)
 
         rel_du = norm(get_free_dof_values(uh) .- get_free_dof_values(uh_prev)) / norm(get_free_dof_values(uh))
         rel_dp = norm(get_free_dof_values(ph) .- get_free_dof_values(ph_prev)) / norm(get_free_dof_values(ph))
         push!(residuals, max(rel_du, rel_dp))
-        @info "Steady primal, Picard iteration $i/$(picard.maxiter): rel Δu = $rel_du, rel Δp = $rel_dp"
+        @info_main "Steady primal, Picard iteration $i/$(picard.maxiter): rel Δu = $rel_du, rel Δp = $rel_dp " *
+                   "($(round(sweep_time, digits=2)) s)"
 
         s = picard_status(residuals, picard)
         if s !== :running
@@ -268,6 +269,8 @@ function solve_inc_primal_steady(prob::AdjFEProblem, simcase::Airfoil, filename,
     log_picard(report, picard)
 
     if !isnothing(filename)
+        # the folder on MAIN first; GridapDistributed writes one .vtu per rank and the .pvtu
+        on_main(() -> mkpath(dirname(abspath(filename))))
         writevtk(Ω, filename; nsubcells=order, cellfields=["uh" => uh, "ph" => ph])
     end
 
@@ -284,23 +287,4 @@ function solve_steady_primal(uh, ph, X, Y, simcase, prob::AdjFEProblem, solver)
 
     uh, ph = xh
     return uh, ph
-end
-
-#############################################################################
-# Averages of snapshot series
-#############################################################################
-
-"""
-    time_average_fields(UH, PH, time_window, dt, t0)
-
-Average the snapshot vectors `UH`, `PH` over the steps whose time lies in
-`time_window`, snapshot `k` being at `t0 + (k-1)·dt`. The unsteady adjoint averages
-its own fields with it.
-"""
-function time_average_fields(UH, PH, time_window, dt::Float64, t0::Float64)
-    t_lo, t_hi = time_window
-    times = t0 .+ dt .* (0:length(UH)-1)
-    indices = findall(t -> t_lo ≤ t ≤ t_hi, times)
-
-    return Statistics.mean(UH[indices]), Statistics.mean(PH[indices])
 end
