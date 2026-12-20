@@ -39,7 +39,7 @@ airfoil_case = Airfoil(MeshParameters((1, 1), 2, meshinfo),
 J(CDCL) = CDCL[1]   # drag
 
 # A step of 5e-4 is above the solver tolerance and below the nonlinear range
-adj_solver = AdjSolver(δ=5e-4, solverp=AdjointSolverParameters(linear_backend=:cpu))
+adj_solver = AdjSolver(δ=5e-4)
 problem = AdjointProblem(rbfd, airfoil_case, adj_solver, (:steady, :steady), J)
 
 dJ, dCDCL = finite_difference_analysis(problem)   # idxs = [1, 21] for a quick check

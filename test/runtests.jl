@@ -3,12 +3,11 @@ using AirfoilTools
 using Gridap
 using Gridap.Algebra
 using Test
+using LinearAlgebra: norm
 
-using GridapSolvers
 import GridapPETSc
 using VMSAdjoint.IncompressibleSolvers: ConstantInTime,
-    boundary_vector, set_free_values!,
-    linear_solver, SolverContext, schur_biform
+    boundary_vector, set_free_values!, release!
 using VMSAdjoint.IncompressibleSolvers: picard_stalled, picard_status
 
 @testset "VMSAdjoint.jl" begin
@@ -55,62 +54,75 @@ using VMSAdjoint.IncompressibleSolvers: picard_stalled, picard_status
         @test !(@test_logs (:warn,) set_free_values!(f, zeros(3), "f"))   # DOF count changed
     end
 
-    @testset "linear solver backends" begin
-        @test linear_solver(:cpu) isa LUSolver
-        @test_throws ArgumentError linear_solver(:gpu)   # the cuDSS backend was removed
-        @test AdjointSolverParameters().linear_backend === :cpu
-        @test AdjointSolverParameters(linear_backend=:petsc).linear_backend === :petsc
-        @test AdjointSolverParameters(linear_backend=:block).linear_backend === :block
-        @test_throws ArgumentError AdjointSolverParameters(linear_backend=:apu)
-        @test AdjSolver(solverp=AdjointSolverParameters(linear_backend=:block)).solverp.linear_backend === :block
-
-        # :block needs the pressure spaces; asking for it without them must say so
-        @test_throws ErrorException linear_solver(:block)
-
-        model = CartesianDiscreteModel((0, 1, 0, 1), (2, 2))
-        Q = TestFESpace(model, ReferenceFE(lagrangian, Float64, 1);
-            conformity=:H1, dirichlet_tags="boundary")
-        P = TrialFESpace(Q, 0.0)
-        dΩ = Measure(Triangulation(model), 2)
-        ctx = SolverContext(P=P, Q=Q, dΩ=dΩ, ν=0.01, τ=0.05)
-        @test linear_solver(:block, ctx) isa GridapSolvers.LinearSolvers.FGMRESSolver
-
-        # the Schur approximation interpolates between the two limits:
-        # τ = θ·dt weights the pressure Laplacian, 1/ν the pressure mass
-        s_transient = schur_biform(ctx)
-        s_steady = schur_biform(SolverContext(P=P, Q=Q, dΩ=dΩ, ν=0.01, τ=Inf))
-        p = interpolate(x -> x[1], P)
-        # steady drops the Laplacian term entirely (no mass matrix in the operator)
-        @test sum(s_steady(p, p)) < sum(s_transient(p, p))
-        @test isfinite(sum(s_steady(p, p)))
-    end
-
-    @testset "PETSc backend reads the adj_ options" begin
-        # GMRES with additive Schwarz and LU blocks, to rtol 1e-12, only if the
-        # adj_ prefix is applied; PETSc's default (GMRES, ILU, rtol 1e-5) would
-        # not match the LU solution to ≈
-        model = CartesianDiscreteModel((0, 1, 0, 1), (4, 4))
+    @testset "coupled PETSc solver" begin
+        # GMRES with additive Schwarz and LU blocks, to rtol 1e-12, only if the adj_ prefix is
+        # applied: PETSc's default (GMRES, ILU, rtol 1e-5) would not match the exact solution.
+        # Two systems of the same pattern share one PETSc matrix: the second copies its values in
+        # place (SVMS's numerical_setup!), and PETSc refactorizes on its symbolic setup
+        model = CartesianDiscreteModel(va_parts(), (1, 1), (0, 1, 0, 1), (4, 4))
         V = TestFESpace(model, ReferenceFE(lagrangian, Float64, 1); dirichlet_tags="boundary")
         U = TrialFESpace(V, 0.0)
         dΩ = Measure(Triangulation(model), 2)
-        op = AffineFEOperator((u, v) -> ∫(∇(u) ⋅ ∇(v))dΩ, v -> ∫(v)dΩ, U, V)
-        x_lu = copy(get_free_dof_values(solve(LinearFESolver(LUSolver()), op)))
-        with_petsc(AdjointSolverParameters(linear_backend=:petsc)) do
-            x = get_free_dof_values(solve(LinearFESolver(linear_solver(:petsc)), op))
-            @test x ≈ x_lu
+        op(k) = AffineFEOperator((u, v) -> ∫(k * (∇(u) ⋅ ∇(v)) + u * v)dΩ, v -> ∫(v)dΩ, U, V)
+        exact(k) = get_free_dof_values(solve(LinearFESolver(LUSolver()), op(k)))   # the test's reference
+        relerr(x, y) = norm(x - y) / norm(y)
+        with_petsc(AdjointSolverParameters()) do
+            s = CoupledPETScSolver()
+            x1 = get_free_dof_values(solve(LinearFESolver(s), op(1.0)))
+            mat = s.setup.ns.B.mat[]
+            x3 = get_free_dof_values(solve(LinearFESolver(s), op(3.0)))
+            @test s.setups == 2 && s.setup.ns.B.mat[] == mat
+            @test relerr(x1, exact(1.0)) < 1e-10 && relerr(x3, exact(3.0)) < 1e-10
+            release!(s)
+            @test isnothing(s.setup) && petsc_objects_left() == 0
+        end
+    end
+
+    @testset "PETSc field split" begin
+        # Stokes on Taylor–Hood elements, with an outflow on the right edge (tag 8), on VA's parts:
+        # the rows of each field, and a Schur complement field split against LU
+        model = CartesianDiscreteModel(va_parts(), (1, 1), (0, 1, 0, 1), (4, 4))
+        V = TestFESpace(model, ReferenceFE(lagrangian, VectorValue{2,Float64}, 2); dirichlet_tags=collect(1:7))
+        Q = TestFESpace(model, ReferenceFE(lagrangian, Float64, 1))
+        U = TrialFESpace(V, x -> VectorValue(x[2] * (1 - x[2]), 0.0))
+        Y, X = MultiFieldFESpace([V, Q]), MultiFieldFESpace([U, Q])
+        rows = field_split_rows(Y, 2)
+        nV, nQ = num_free_dofs(V), num_free_dofs(Q)
+        # one part: the velocity rows first, then the pressure rows (GridapDistributed's numbering)
+        @test rows.velocity == 0:nV-1 && rows.pressure == nV:nV+nQ-1
+        dΩ = Measure(Triangulation(model), 4)
+        a((u, p), (v, q)) = ∫(∇(v) ⊙ ∇(u) - (∇ ⋅ v) * p - q * (∇ ⋅ u))dΩ
+        op = AffineFEOperator(a, ((v, q),) -> ∫(0.0 * q)dΩ, X, Y)
+        x_lu = solve(LinearFESolver(LUSolver()), op)
+        fieldsplit = "-adj_ksp_type fgmres -adj_ksp_rtol 1e-12 -adj_ksp_atol 0.0 -adj_ksp_error_if_not_converged " *
+                     "-adj_pc_type fieldsplit -adj_pc_fieldsplit_type schur -adj_pc_fieldsplit_schur_fact_type full " *
+                     "-adj_pc_fieldsplit_schur_precondition selfp -adj_fieldsplit_u_ksp_type preonly " *
+                     "-adj_fieldsplit_u_pc_type asm -adj_fieldsplit_u_sub_pc_type lu " *   # PETSc has no LU of an MPIAIJ matrix
+                     "-adj_fieldsplit_p_ksp_type gmres -adj_fieldsplit_p_ksp_rtol 1e-12 -adj_fieldsplit_p_pc_type jacobi"
+        # two sessions: PETSc 3.15.2 forgets the Schur complement's matrix type after the
+        # first one of a process, which with_petsc registers again (register_schur_complement)
+        for session in 1:2
+            with_petsc(AdjointSolverParameters(petsc_options=fieldsplit)) do
+                s = CoupledPETScSolver(rows)
+                x = solve(LinearFESolver(s), op)
+                # the 2-norm: PartitionedArrays 0.3.5 gives 1.0 for norm(v, Inf) of any distributed vector
+                @test norm(get_free_dof_values(x) - get_free_dof_values(x_lu)) < 1e-8 * norm(get_free_dof_values(x_lu))
+                release!(s)
+                # a field split without the rows is refused, not solved as one block
+                @test_throws ArgumentError solve(LinearFESolver(CoupledPETScSolver()), op)
+            end
         end
     end
 
     @testset "adjoint solver settings" begin
         sp = AdjointSolverParameters()
-        @test sp.matrix_freq_update == 4 && sp.transient_steps == 10
+        @test sp.transient_steps == 10
         @test all(startswith("-adj_"), filter(startswith("-"), split(sp.petsc_options)))
         @test all(startswith("-mesh_"), filter(startswith("-"), split(sp.mesh_petsc_options)))
         # no parallel direct solver (owner, 2026-12-19): Krylov methods with local LU blocks or multigrid
         @test !occursin("mumps", sp.petsc_options * sp.mesh_petsc_options)
         @test_throws ArgumentError AdjointSolverParameters(petsc_options="-ksp_type cg")         # VA's prefix only
         @test_throws ArgumentError AdjointSolverParameters(mesh_petsc_options="-adj_ksp_type cg")
-        @test_throws ArgumentError AdjointSolverParameters(matrix_freq_update=0)
         @test_throws ArgumentError AdjointSolverParameters(transient_steps=-1)
         @test sp.picard.maxiter == 200 && sp.picard.tol == 1e-6
         @test_throws ArgumentError PicardParameters(maxiter=0)
@@ -150,15 +162,17 @@ using VMSAdjoint.IncompressibleSolvers: picard_stalled, picard_status
         V = TestFESpace(model, ReferenceFE(lagrangian, Float64, 1); dirichlet_tags="boundary")
         dΩ = Measure(Triangulation(model), 2)
         A = assemble_matrix((u, v) -> ∫(∇(u) ⋅ ∇(v))dΩ, V, V)
-        setup() = numerical_setup(symbolic_setup(linear_solver(:petsc), A), A)   # a KSP and its matrix
-        left = with_petsc(AdjointSolverParameters(linear_backend=:petsc); stage="a test session") do
-            ns = setup()
+        setup!(s) = numerical_setup(symbolic_setup(s, A), A)   # a KSP and its matrix
+        # a solver made and dropped in a function of its own: no frame of the session keeps it
+        @noinline unreferenced_setup() = (setup!(CoupledPETScSolver()); nothing)
+        left = with_petsc(AdjointSolverParameters(); stage="a test session") do
+            s = CoupledPETScSolver()
+            setup!(s)
             # still referenced: reported, and the run goes on
             @test_logs (:warn, r"2 PETSc objects are still alive after a stage") check_petsc_objects("a stage")
-            GridapPETSc.Finalize(ns)
-            GridapPETSc.Finalize(ns.B)
+            release!(s)
             n_destroyed = petsc_objects_left()
-            setup()   # not kept: the garbage collection destroys it
+            unreferenced_setup()   # not kept: the garbage collection destroys it
             n_destroyed, petsc_objects_left()
         end
         @test left == (0, 0)

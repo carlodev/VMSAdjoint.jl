@@ -27,7 +27,9 @@
 # θ-method, of the Dirichlet lifting, or of the transient FE spaces.
 #
 # Cost per chunk of N steps: 1 assembly + 1 factorization + N residual
-# assemblies + N back-substitutions, instead of N of each.
+# assemblies + N back-substitutions, instead of N of each. With VA's PETSc
+# solver (`CoupledPETScSolver`) the chunks share one PETSc matrix and KSP: each
+# chunk copies its values in place, and PETSc refactorizes on its symbolic setup.
 #############################################################################
 
 """
@@ -40,7 +42,8 @@ the operator every `freq` steps and reusing its factorization in between.
 - `make_operator()` -> `TransientLinearFEOperator`, built with
   `constant_forms = (true, true)` around the *current* linearization field.
   Called once per chunk.
-- `lsolver`         -> the Gridap `LinearSolver` (see [`linear_solver`](@ref)).
+- `lsolver`         -> the Gridap `LinearSolver`: VA's [`CoupledPETScSolver`](@ref),
+  whose PETSc matrix and KSP every chunk reuses.
 - `X`               -> transient trial space; `X(t)` must be valid at every
   chunk boundary.
 - `xh0`             -> initial `FEFunction` on `X(t0)`.
@@ -110,17 +113,4 @@ function march_frozen_theta(make_operator::Function, lsolver, X, xh0,
     end
 
     return FEFunction(X(t0 + nsteps * dt), state)
-end
-
-"""
-    solver_context(simcase, dΩ, P, Q; transient)
-
-Build the [`SolverContext`](@ref) the `:block` backend needs. `τ = θ·dt` for a
-transient stage operator, `Inf` for a steady one.
-"""
-function solver_context(simcase::Airfoil, dΩ, P, Q; transient::Bool)
-    (; ν) = physical_params(simcase)
-    (; dt) = time_params(simcase)
-    (; θ) = solver_params(simcase)
-    return SolverContext(P=P, Q=Q, dΩ=dΩ, ν=ν, τ=transient ? θ * dt : Inf)
 end

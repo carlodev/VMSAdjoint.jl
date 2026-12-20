@@ -147,6 +147,18 @@ cd(mktempdir()) do
     grad = compute_gradient(am, rbfd, airfoil_case, uh, uhadj)
     @test penalty_gradient(rbfd, thick_penalty) == zeros(Ndes)   # the penalty is zero on a 12 % airfoil
 
+    # Its quadrature, set up once per design (ShapeSensitivity: the weights of every parameter at
+    # the points), against the plain integrals, one per parameter: the same to round-off
+    ν = physical_params(airfoil_case).ν
+    plain = zeros(Ndes)
+    for i in 1:Ndes, (tag, w) in am.problem.sides
+        δβ = VMSAdjoint.IteratorTools.normal_velocity(rbfd, i, airfoil_case)(tag, w)
+        isnothing(δβ) && continue
+        ∂ₙᵗ(u) = tangential_normal_derivative(u, w.n_Γ)
+        plain[i] += sum(∫(ν * (∂ₙᵗ(uh) ⋅ ∂ₙᵗ(uhadj)) * δβ)w.dΓ) / force_reference(airfoil_case)
+    end
+    @test grad ≈ plain rtol = 1e-12
+
     # The same gradient through one mesh motion per parameter, (dh·n)/δ: on the
     # same mesh they agree, up to the P1 interpolation of the velocity on this
     # coarse surface (30 + 18 nodes; 3 % in L2 on 2026-12-18)

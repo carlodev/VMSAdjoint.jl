@@ -3,7 +3,9 @@ module IteratorTools
 using Parameters
 using Gridap
 using Gridap.FESpaces
-using Gridap.CellData:OperationCellField, GenericMeasure
+using Gridap.CellData: OperationCellField, GenericMeasure, change_domain
+using Gridap.TensorValues: meas
+using LinearAlgebra: mul!
 using SegregatedVMSSolver.ParametersDef
 using AirfoilTools
 using VMSAdjoint.Parallel
@@ -18,7 +20,7 @@ using SHA: sha1
 import AirfoilGmsh, SegregatedVMSSolver   # their versions, in design.h5 and the summaries
 using SegregatedVMSSolver.ReadAirfoilResults: SurfaceData, airfoil_surface, time_steps, airfoil_coefficients
 using SegregatedVMSSolver: wall_force
-using GridapDistributed: DistributedDiscreteModel, DistributedMeasure, DistributedDomainContribution, local_views, get_cell_gids
+using GridapDistributed: DistributedDiscreteModel, DistributedMeasure, DistributedCellField, local_views, get_cell_gids
 using PartitionedArrays: getany, partition, own_to_local, own_to_global, local_to_global
 using MPI
 

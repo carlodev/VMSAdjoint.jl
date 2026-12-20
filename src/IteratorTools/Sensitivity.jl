@@ -91,45 +91,102 @@ the measure `w.dΓ` and the normal `w.n_Γ`, from the body into the fluid):
 
 with v the primal velocity, ψ the adjoint velocity, ∂ₙᵗ the tangential wall-shear operator
 [`tangential_normal_derivative`](@ref) (dimension-generic; in 2D the former kernel (∂v_t/∂n)(∂ψ_t/∂n)), and
-`δβ_i = Vns[i](tag, w)` the normal velocity of parameter `i` on the side (`nothing`: the side does not move). The
-normal velocities are built once, here.
+`δβ_i = Vns[i](tag, w)` the normal velocity of parameter `i` on the side (`nothing`: the side does not move).
 
 Called as `s(v, ψ)`, it returns **this rank's part** of the integrals (its own faces), a vector with one entry per
 parameter, with no communication: the gradient is `global_sum` of it (steady, [`compute_gradient`](@ref)), or of its
 sum over the time steps of the window (the unsteady adjoint, `solve_inc_adj(...; sensitivity)`, which keeps the
 primal–adjoint covariance that a product of time averages drops: Srinath & Mittal, JCP 2010, Eq. 12).
 
+Only the wall-shear product `S` changes from one call to the next: the rest of each integrand is the design's. So the
+quadrature of every side is set up once, here, as a matrix `W` of the weights of every parameter at its points,
+`W[q, i] = ν δβ_i(x_q) w_q |J_q| / C∞` (the quadrature weight and the Jacobian of the face, as Gridap's `integrate`
+takes them), and a call evaluates `S` at the points once and returns `Wᵀ S`: one evaluation of the wall shear per
+call instead of one per parameter (phase 6: about 1 s of each time step of the unsteady adjoint's window with 40
+parameters on the figure mesh, on one process), and the same integrals to round-off.
+
 `C∞ = ½ c u∞²` is the force-coefficient reference ([`force_reference`](@ref)).
 """
 struct ShapeSensitivity{T}
-    terms::T            # per side: (w, [δβ_i or nothing])
+    sides::T            # per side moved by a parameter: (; n_Γ, quad, x, W, S)
     nparams::Int
-    ν::Float64
-    C∞::Float64
 end
 
 function ShapeSensitivity(sides, Vns::AbstractVector, ν::Real, C∞::Real)
-    terms = [(w, Any[Vn(tag, w) for Vn in Vns]) for (tag, w) in sides]
-    return ShapeSensitivity(terms, length(Vns), Float64(ν), Float64(C∞))
+    terms = map(collect(sides)) do (tag, w)
+        δβs = Any[Vn(tag, w) for Vn in Vns]
+        all(isnothing, δβs) && return nothing
+        quad = local_part(w.dΓ).quad
+        x = get_cell_points(quad)
+        dV = point_weights(quad)
+        W = zeros(length(dV), length(Vns))
+        for (i, δβ) in enumerate(δβs)
+            isnothing(δβ) && continue
+            W[:, i] .= point_values!(zeros(length(dV)), local_part(δβ), quad, x) .* dV .* (ν / C∞)
+        end
+        return (; n_Γ=w.n_Γ, quad, x, W, S=zeros(length(dV)))
+    end
+    return ShapeSensitivity(Tuple(filter(!isnothing, terms)), length(Vns))
 end
 
 function (s::ShapeSensitivity)(uh, uhadj)
     g = zeros(s.nparams)
-    for (w, δβs) in s.terms
-        all(isnothing, δβs) && continue
-        ∂ₙᵗ(u) = tangential_normal_derivative(u, w.n_Γ)
-        wall_shear = ∂ₙᵗ(uh) ⋅ ∂ₙᵗ(uhadj)
-        for (i, δβ) in enumerate(δβs)
-            isnothing(δβ) && continue
-            g[i] += local_sum(∫(s.ν * wall_shear * δβ)w.dΓ)
-        end
+    for t in s.sides
+        ∂ₙᵗ(u) = tangential_normal_derivative(u, t.n_Γ)
+        point_values!(t.S, local_part(∂ₙᵗ(uh) ⋅ ∂ₙᵗ(uhadj)), t.quad, t.x)
+        mul!(g, transpose(t.W), t.S, 1.0, 1.0)
     end
-    return g ./ s.C∞
+    return g
 end
 
-"This rank's part of an integral: the sum over its own cells (a distributed contribution), or the whole sum on one part."
-local_sum(c::DistributedDomainContribution) = getany(map(sum, local_views(c)))
-local_sum(c::Gridap.CellData.DomainContribution) = sum(c)
+"This rank's part of a distributed cell field or measure (VA runs one part per process); the object itself on one serial part."
+local_part(a::Union{DistributedCellField,DistributedMeasure}) = getany(local_views(a))
+local_part(a) = a
+
+"""
+    point_weights(quad::CellQuadrature) -> Vector
+
+The weight of every quadrature point of `quad`, cell after cell: `w_q |J_q|`, the quadrature weight times the measure
+of the Jacobian of the cell map, which is what Gridap's `integrate` multiplies the integrand by (with the integrand
+given in the reference domain and the integral in the physical one; the weight alone otherwise, as there).
+"""
+function point_weights(quad::CellQuadrature)
+    w = quad.cell_weight
+    by_jacobian = quad.data_domain_style == ReferenceDomain() && quad.integration_domain_style == PhysicalDomain()
+    Jt = by_jacobian ? lazy_map(evaluate, lazy_map(∇, get_cell_map(quad.trian)), quad.cell_point) : nothing
+    out = Float64[]
+    cw = array_cache(w)
+    cJ = by_jacobian ? array_cache(Jt) : nothing
+    for c in eachindex(w)
+        wc = getindex!(cw, w, c)
+        if by_jacobian
+            Jc = getindex!(cJ, Jt, c)
+            append!(out, (wc[q] * meas(Jc[q]) for q in eachindex(wc)))
+        else
+            append!(out, wc)
+        end
+    end
+    return out
+end
+
+"""
+    point_values!(out, f, quad, x) -> out
+
+The values of the scalar cell field `f` at the quadrature points `x` of `quad` (`get_cell_points(quad)`), cell after
+cell, in the order of [`point_weights`](@ref): `f` is taken to the quadrature's domain as Gridap's `integrate` does.
+"""
+function point_values!(out::Vector{Float64}, f, quad::CellQuadrature, x)
+    fx = change_domain(f, quad.trian, quad.data_domain_style)(x)
+    cache = array_cache(fx)
+    k = 0
+    for c in eachindex(fx)
+        for v in getindex!(cache, fx, c)
+            out[k+=1] = v
+        end
+    end
+    k == length(out) || error("point_values!: $k quadrature points, expected $(length(out))")
+    return out
+end
 
 """
     shape_sensitivity(am, d, simcase; idxs = 1:num_parameters(d)) -> ShapeSensitivity

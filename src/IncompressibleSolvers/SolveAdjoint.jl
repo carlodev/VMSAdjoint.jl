@@ -10,9 +10,12 @@ Solve the adjoint problem, `timed ∈ (:steady, :unsteady)`, on the mesh of `am`
 (its [`AdjFEProblem`](@ref)), with airfoil Dirichlet value `d_bc = -dJ/d[CD,CL]`
 and primal solution `(uh, ph)`. Collective.
 When `filename` is omitted it defaults to `"inc-adj-<timed>"`.
-`solverp` ([`AdjointSolverParameters`](@ref)) sets the linear solver, and for
-`:unsteady` the chunk length `matrix_freq_update` and the start-up steps
-`transient_steps` discarded from the averaging (see [`solve_inc_adj_unsteady`](@ref)).
+The linear systems are solved by PETSc ([`CoupledPETScSolver`](@ref)), in the PETSc
+session already open (the design's) or in one of its own, with the options of
+`solverp` ([`AdjointSolverParameters`](@ref)), which for `:unsteady` also sets the
+start-up steps `transient_steps` discarded from the averaging (see
+[`solve_inc_adj_unsteady`](@ref)). The unsteady chunk length and θ are the primal's,
+from SVMS's `SolverParameters`.
 
 Returns a named tuple whose first two entries are the adjoint velocity and
 pressure, so `ϕu, ϕp = solve_inc_adj(...)` works for both:
@@ -35,15 +38,13 @@ end
 
 function solve_inc_adj(am::AirfoilModel, simcase::Airfoil, d_bc::Vector{Float64}, filename::String, timed::Symbol, uh, ph;
                        solverp::AdjointSolverParameters=AdjointSolverParameters(), history=nothing, sensitivity=nothing)
-    if timed === :steady
-        solve_inc_adj_steady(am.problem, simcase, d_bc, filename, uh, ph, solverp.linear_backend)
-    elseif timed === :unsteady
-        isnothing(history) && throw(ArgumentError(
-            "the unsteady adjoint needs the primal history: pass `history`, as returned " *
-            "by solve_svms_primal(am, simcase, :unsteady; dir)"))
+    timed in (:steady, :unsteady) || throw(ArgumentError("timed must be :steady or :unsteady, got :$timed"))
+    timed === :unsteady && isnothing(history) && throw(ArgumentError(
+        "the unsteady adjoint needs the primal history: pass `history`, as returned " *
+        "by solve_svms_primal(am, simcase, :unsteady; dir)"))
+    return in_petsc_session(solverp; stage="the $timed adjoint") do
+        timed === :steady ? solve_inc_adj_steady(am.problem, simcase, d_bc, filename, uh, ph) :
         solve_inc_adj_unsteady(am.problem, simcase, d_bc, filename, uh, ph, history, solverp, sensitivity)
-    else
-        throw(ArgumentError("timed must be :steady or :unsteady, got :$timed"))
     end
 end
 
@@ -51,8 +52,8 @@ end
 # Steady solver
 #############################################################################
 
-function solve_inc_adj_steady(prob::AdjFEProblem, simcase::Airfoil, d_boundary::Vector{Float64}, filename, uh, ph, linear_backend::Symbol=:cpu)
-    (; order, Ω, dΩ) = prob
+function solve_inc_adj_steady(prob::AdjFEProblem, simcase::Airfoil, d_boundary::Vector{Float64}, filename, uh, ph)
+    (; order, Ω) = prob
     D = space_dim(simcase)
 
     V_adj, Q_adj = prob.V, prob.Q
@@ -63,15 +64,15 @@ function solve_inc_adj_steady(prob::AdjFEProblem, simcase::Airfoil, d_boundary::
     U_adj = TrialFESpace(V_adj, [boundary_vector(d_boundary, D), u_zero, u_zero])
     P_adj = TrialFESpace(Q_adj, 0.0)
 
-    Y_adj = velocity_pressure_space(V_adj, Q_adj, linear_backend)
-    X_adj = velocity_pressure_space(U_adj, P_adj, linear_backend)
+    Y_adj = MultiFieldFESpace([V_adj, Q_adj])
+    X_adj = MultiFieldFESpace([U_adj, P_adj])
 
     res_adj, rhs_adj = equations_adjoint(simcase, prob, uh, :steady; ph)
     op_adj = AffineFEOperator(res_adj, rhs_adj, X_adj, Y_adj)
 
-    ctx = solver_context(simcase, dΩ, P_adj, Q_adj; transient=false)
-    solver = LinearFESolver(linear_solver(linear_backend, ctx))
-    ϕu, ϕp = Gridap.solve(solver, op_adj)
+    solver = coupled_solver(Y_adj, D)
+    ϕu, ϕp = Gridap.solve(LinearFESolver(solver), op_adj)
+    release!(solver)
 
     res_path = "Results_adj"
     # `filename` may carry a directory; the folder on MAIN, then every rank writes its .vtu
@@ -109,8 +110,10 @@ windowed rather than converged.
 
 The operator is linearized, chunk by chunk, about the primal snapshot at the
 chunk's midpoint, read from `history` ([`PrimalHistory`](@ref)); `uh`, the primal
-mean, is not modified. It is rebuilt every `solverp.matrix_freq_update` steps, the
-adjoint's own chunk length; θ is the primal's (`SolverParameters`).
+mean, is not modified. It is rebuilt every `matrix_freq_update` steps and θ is the
+primal's: both from SVMS's `SolverParameters`, as SVMS's own time loop updates its
+matrices (owner, 2026-12-20). Every chunk copies its matrix into the same PETSc matrix
+([`CoupledPETScSolver`](@ref)), so PETSc keeps its symbolic setup for the whole march.
 
 Nothing of the march is kept in memory: the adjoint fields are averaged as they
 come (a running sum of their own free values), and at each step of the window
@@ -122,12 +125,11 @@ keeps the primal–adjoint covariance that a product of time averages drops
 """
 function solve_inc_adj_unsteady(prob::AdjFEProblem, simcase::Airfoil, d_boundary::Vector{Float64}, filename, uh, ph,
                                 history, solverp::AdjointSolverParameters, sensitivity=nothing)
-    (; linear_backend, matrix_freq_update) = solverp
     adj_transient_steps = solverp.transient_steps
     D = space_dim(simcase)
-    (; order, Ω, dΩ) = prob
+    (; order, Ω) = prob
     (; t0, tF, dt, time_window) = time_params(simcase)
-    (; θ) = solver_params(simcase)
+    (; θ, matrix_freq_update) = solver_params(simcase)
     (; vtu_interval) = export_params(simcase) # a .vtu every vtu_interval steps; 0: only the initial one
 
     V_adj, Q_adj = prob.V, prob.Q
@@ -141,8 +143,8 @@ function solve_inc_adj_unsteady(prob::AdjFEProblem, simcase::Airfoil, d_boundary
     U_adj = TransientTrialFESpace(V_adj, [u0, u_walls, u_walls])
     P_adj = TransientTrialFESpace(Q_adj, p0)
 
-    Y_adj = velocity_pressure_space(V_adj, Q_adj, linear_backend)
-    X_adj = velocity_pressure_space(U_adj, P_adj, linear_backend)
+    Y_adj = MultiFieldFESpace([V_adj, Q_adj])
+    X_adj = MultiFieldFESpace([U_adj, P_adj])
 
     uh0_adj = adjoint_terminal_velocity(U_adj(t0), D)
     ph0_adj = interpolate(p0(t0), P_adj(t0))
@@ -226,8 +228,7 @@ function solve_inc_adj_unsteady(prob::AdjFEProblem, simcase::Airfoil, d_boundary
     end
     set_linearization!(0)
 
-    ctx = solver_context(simcase, dΩ, P_adj, Q_adj; transient=true)
-    lsolver = linear_solver(linear_backend, ctx)
+    lsolver = coupled_solver(Y_adj, D)
 
     make_operator = function ()
         (; uh, ph, uh_prev) = lin[]
@@ -236,12 +237,7 @@ function solve_inc_adj_unsteady(prob::AdjFEProblem, simcase::Airfoil, d_boundary
             constant_forms=(true, true))
     end
 
-    refresh! = function (steps_done, _state)
-        set_linearization!(steps_done)
-        # PETSc keeps at most 256 objects registered for destruction: free the
-        # last chunk's matrix and solver now, not at a later garbage collection
-        linear_backend === :petsc && destroy_unreferenced_petsc_objects()
-    end
+    refresh! = (steps_done, _state) -> set_linearization!(steps_done)
 
     accumulate!(0, uh0_adj, ph0_adj)
     createpvd(va_parts(), filename) do pvd
@@ -263,6 +259,9 @@ function solve_inc_adj_unsteady(prob::AdjFEProblem, simcase::Airfoil, d_boundary
         march_frozen_theta(make_operator, lsolver, X_adj, xh0_adj, t0, tF, dt, θ, matrix_freq_update;
             on_step! = on_step!, refresh! = refresh!, label = "Adjoint")
     end
+    @info_main "Adjoint: one PETSc matrix for the march, $(lsolver.setups) numerical setups " *
+               "(one per $matrix_freq_update steps, SolverParameters.matrix_freq_update)"
+    release!(lsolver)
 
     scale_own_values!(sum_u, 1 / n_average)
     scale_own_values!(sum_p, 1 / n_average)
@@ -295,16 +294,3 @@ add_own_values!(a::AbstractVector, b::AbstractVector) = (a .+= b)
 "`a *= s` on the values each rank owns."
 scale_own_values!(a::PVector, s::Real) = (map(x -> x .*= s, own_values(a)); a)
 scale_own_values!(a::AbstractVector, s::Real) = (a .*= s)
-
-"""
-    destroy_unreferenced_petsc_objects()
-
-Collective. Destroy the PETSc objects no longer referenced: a full garbage
-collection (their finalizers register them for destruction), then PETSc's
-`PetscObjectRegisterDestroyAll`, as SVMS does after every solve.
-"""
-function destroy_unreferenced_petsc_objects()
-    GC.gc()
-    GridapPETSc.@check_error_code GridapPETSc.PETSC.PetscObjectRegisterDestroyAll()
-    return nothing
-end

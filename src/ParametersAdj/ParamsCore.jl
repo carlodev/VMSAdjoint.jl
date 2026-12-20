@@ -217,30 +217,23 @@ Base.@kwdef struct PicardParameters
 end
 
 """
-    AdjointSolverParameters(; linear_backend=:cpu, petsc_options=default_adjoint_petsc_options(),
-                              mesh_petsc_options=default_mesh_petsc_options(), matrix_freq_update=4,
+    AdjointSolverParameters(; petsc_options=default_adjoint_petsc_options(),
+                              mesh_petsc_options=default_mesh_petsc_options(),
                               transient_steps=10, picard=PicardParameters())
 
 VA's own solver settings: those of the adjoint, of the mesh motion, and of VA's
-steady verification primal. SVMS's `SolverParameters` goes to the primal only: VA
-used to read its fields with other meanings (`M` as an output interval,
-`matrix_freq_update` as the Picard count, `petsc_options` for the coupled system).
+steady verification primal.
 
-- `linear_backend` selects how VA's coupled velocity-pressure systems (the adjoint,
-  the Picard primal) are solved:
-  - `:cpu`   UMFPACK LU (default): exact. On several parts PartitionedArrays
-             gathers the matrix on MAIN, so it does not scale: for verification
-             and small cases.
-  - `:petsc` PETSc KSP with the options prefix `adj_`, configured by
-             `petsc_options`; it runs inside the design's PETSc session (`with_petsc`)
-  - `:block` GridapSolvers FGMRES with a block velocity/pressure preconditioner
-- `petsc_options`: the PETSc options of the `:petsc` backend, every one with the
+VA solves its coupled velocity–pressure systems (the adjoint, the Picard primal)
+with PETSc only, distributed over the MPI processes, as SVMS does (owner,
+2026-12-20: never on one process; the UMFPACK and GridapSolvers backends `:cpu` and
+`:block` are gone, and with them `linear_backend`).
+
+- `petsc_options`: the PETSc options of the coupled systems, every one with the
   `adj_` prefix. Default [`default_adjoint_petsc_options`](@ref): GMRES with ASM and LU
   sub-blocks, no parallel direct solver (owner, 2026-12-19: no MUMPS).
 - `mesh_petsc_options`: the PETSc options of the mesh motion, every one with the
   `mesh_` prefix. Default [`default_mesh_petsc_options`](@ref): CG with GAMG.
-- `matrix_freq_update`: the unsteady adjoint's chunk length: its operator is
-  rebuilt and refactorized every `matrix_freq_update` steps.
 - `transient_steps`: how many time steps of adjoint start-up transient the
   unsteady adjoint discards from its averaging (see
   [`IncompressibleSolvers.solve_inc_adj_unsteady`](@ref)). A convergence
@@ -248,65 +241,77 @@ used to read its fields with other meanings (`M` as an output interval,
   averaging window, before trusting an unsteady gradient.
 - `picard`: the [`PicardParameters`](@ref) of the steady primal.
 
-The time-integration parameter θ is not here: the adjoint reads it from SVMS's
-`SolverParameters`, so it cannot drift from the primal's.
+The time-integration parameter θ and the interval of the unsteady adjoint's
+matrix updates are not here: the adjoint reads them from SVMS's `SolverParameters`
+(`θ`, `matrix_freq_update`), so they cannot drift from the primal's (owner,
+2026-12-20: the matrix updates are decided as in SVMS).
 """
 Base.@kwdef struct AdjointSolverParameters
-    linear_backend::Symbol = :cpu
     petsc_options::String = default_adjoint_petsc_options()
     mesh_petsc_options::String = default_mesh_petsc_options()
-    matrix_freq_update::Int = 4
     transient_steps::Int = 10
     picard::PicardParameters = PicardParameters()
-    function AdjointSolverParameters(linear_backend, petsc_options, mesh_petsc_options, matrix_freq_update,
-                                     transient_steps, picard)
-        linear_backend in (:cpu, :petsc, :block) ||
-            throw(ArgumentError("linear_backend must be one of (:cpu, :petsc, :block), got :$linear_backend"))
-        matrix_freq_update >= 1 || throw(ArgumentError("matrix_freq_update must be >= 1, got $matrix_freq_update"))
+    function AdjointSolverParameters(petsc_options, mesh_petsc_options, transient_steps, picard)
         transient_steps >= 0 || throw(ArgumentError("transient_steps must be non-negative, got $transient_steps"))
         for (name, opts, prefix) in (("petsc_options", petsc_options, "-adj_"), ("mesh_petsc_options", mesh_petsc_options, "-mesh_"))
             bad = filter(o -> startswith(o, "-") && !startswith(o, prefix), split(opts))
             isempty(bad) || throw(ArgumentError("every option of $name starts with $prefix, not $(join(bad, ", "))"))
         end
-        new(linear_backend, petsc_options, mesh_petsc_options, matrix_freq_update, transient_steps, picard)
+        new(petsc_options, mesh_petsc_options, transient_steps, picard)
     end
 end
 
 """
     default_adjoint_petsc_options() -> String
 
-The default PETSc options of VA's `:petsc` backend (prefix `adj_`): GMRES
-preconditioned by the additive Schwarz method with one layer of overlap, and an
+The default PETSc options of VA's coupled systems (prefix `adj_`): GMRES
+preconditioned by the additive Schwarz method with four layers of overlap, and an
 LU factorization of each rank's block (PETSc's own serial LU). On one rank the
 block is the whole matrix: a direct solve, in one iteration. No parallel direct
 solver (owner, 2026-12-19: no MUMPS). The stabilized pressure block (PSPG) is
 nonzero, so the blocks need no pivoting tricks.
 
-Measured on the coarse case of the tests (2026-12-19):
+The overlap sets the speed on several ranks (phase 6, measured 2026-12-20 on the
+figure mesh, 177 k unknowns, unsteady system, GMRES iterations at rtol 1e-12): one
+layer is one ring of matrix neighbours, about one P2 element, thin across the
+boundary layer. Two ranks: overlap 1 86 iterations, 4 21; four: 121 and 27; six: 157
+and 31 (overlap 6: 22). On four ranks the unsteady adjoint's march took 80.8 s with
+overlap 4 against 157.9 s with 1, the gradient unchanged (6.8e-10 from UMFPACK's exact solve).
+Overlaps 4 to 6 are within about 10 % of each other on two to six ranks; 4 has the
+cheaper factorization. Block Jacobi (no overlap) broke GMRES down (error 82). The
+field splits PETSc offers (`-adj_pc_type fieldsplit`, with VA's index sets:
+[`field_split_rows`](@ref)) were slower on one rank and did not converge on four.
+
+Measured on the coarse case of the tests (2026-12-19, overlap 1):
 - GMRES orthogonalizes by modified Gram-Schmidt. With the classical one (PETSc's
   default) the 200-vector restart lost orthogonality on two ranks (PETSc stopped:
   the recursion's residual far from the true one); FGMRES, BiCGStab, block Jacobi,
   an overlap of 2 and right preconditioning, all without modified Gram-Schmidt,
   did not converge in 3000 iterations. With it: 110 iterations on two ranks.
 - rtol 1e-12, on the preconditioned residual: on four ranks, 159 iterations and
-  the gradient 2.6e-8 from the exact solve (`:cpu`), where rtol 1e-10 took 151
+  the gradient 2.6e-8 from the exact solve (UMFPACK), where rtol 1e-10 took 151
   iterations and left 1.5e-6.
 
-Phase 6 chooses the scalable solvers of the coupled adjoint. A solve that does
-not converge is an error (`-adj_ksp_error_if_not_converged`).
+As in SVMS's options, PETSc prints each solve's reason and iterations
+(`-adj_ksp_converged_reason`, on the first process) and a solve that does not
+converge is an error (`-adj_ksp_error_if_not_converged`), after at most 500
+iterations (owner, 2026-12-20: not PETSc's default 10 000). On several processes
+PETSc's error handler prints the error on the first process and ends the job.
 """
 default_adjoint_petsc_options() =
     "-adj_ksp_type gmres -adj_ksp_gmres_restart 200 -adj_ksp_gmres_modifiedgramschmidt -adj_ksp_rtol 1e-12 " *
-    "-adj_ksp_atol 0.0 -adj_ksp_max_it 2000 -adj_ksp_error_if_not_converged " *
-    "-adj_pc_type asm -adj_pc_asm_overlap 1 -adj_sub_pc_type lu"
+    "-adj_ksp_atol 0.0 -adj_ksp_max_it 500 -adj_ksp_converged_reason -adj_ksp_error_if_not_converged " *
+    "-adj_pc_type asm -adj_pc_asm_overlap 4 -adj_sub_pc_type lu"
 
 """
     default_mesh_petsc_options() -> String
 
 The default PETSc options of the mesh motion (prefix `mesh_`): conjugate gradients
 with algebraic multigrid (GAMG) on the stiffened Laplacian, which is symmetric
-positive definite, to a relative residual of 1e-12. A solve that does not converge
-is an error (`-mesh_ksp_error_if_not_converged`).
+positive definite, to a relative residual of 1e-12. As in SVMS's options, PETSc
+prints each solve's reason and iterations (`-mesh_ksp_converged_reason`) and a solve
+that does not converge is an error (`-mesh_ksp_error_if_not_converged`), after at
+most 500 iterations (owner, 2026-12-20).
 
 On several processes GAMG is not bitwise reproducible: its setup assembles the
 coarse operators from contributions of other ranks, which PETSc adds in the order
@@ -318,7 +323,7 @@ lu`) is reproducible (8 of 8 identical meshes on four processes) but scales wors
 305 CG iterations against GAMG's 269 on the coarse case of the tests.
 """
 default_mesh_petsc_options() = "-mesh_ksp_type cg -mesh_pc_type gamg -mesh_ksp_rtol 1e-12 -mesh_ksp_atol 0.0 " *
-                               "-mesh_ksp_max_it 2000 -mesh_ksp_error_if_not_converged"
+                               "-mesh_ksp_max_it 500 -mesh_ksp_converged_reason -mesh_ksp_error_if_not_converged"
 
 """
     AdjSolver

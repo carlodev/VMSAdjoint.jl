@@ -94,8 +94,10 @@ end
 VA's steady coupled primal on the mesh of `am` (its [`AdjFEProblem`](@ref)), kept
 to verify gradients: the production primal is SVMS's ([`solve_svms_primal`](@ref),
 phase 4). It has SVMS's boundary conditions and equations, solved coupled.
-When `filename` is omitted it defaults to `"inc-primal-steady"`.
-`solverp.linear_backend` selects the linear solver (see [`linear_solver`](@ref)).
+When `filename` is omitted it defaults to `"inc-primal-steady"`. Collective.
+The sweeps are solved by PETSc ([`CoupledPETScSolver`](@ref), one PETSc matrix for
+all of them), in the PETSc session already open or in one of its own, with the
+options of `solverp`.
 
 A Picard loop, configured by `solverp.picard` ([`PicardParameters`](@ref)): it ends
 at the tolerance, when the residual stalls, or at the cap. It starts from `uh0`,
@@ -119,7 +121,9 @@ function solve_inc_primal(am::AirfoilModel, simcase::Airfoil, filename::String, 
     has_reynolds_stress(simcase) && throw(ArgumentError(
         "VA's Picard primal has no second VMS term (VMS(order; reynolds_stress = true)): use SVMS's, " *
         "solve_svms_primal or AdjSolver(primal = :svms)"))
-    return solve_inc_primal_steady(am.problem, simcase, filename, uh0, ph0, solverp)
+    return in_petsc_session(solverp; stage="the steady Picard primal") do
+        solve_inc_primal_steady(am.problem, simcase, filename, uh0, ph0, solverp)
+    end
 end
 
 #############################################################################
@@ -143,17 +147,6 @@ function create_primal_spaces(model, simcase::Airfoil)
 
     return V, Q
 end
-
-"""
-    velocity_pressure_space(Vu, Qp, backend)
-
-Product velocity/pressure space, block-assembled for the `:block` backend and
-interleaved (Gridap's default) otherwise — see [`multifield_style`](@ref).
-Works for both plain and transient component spaces, since
-`TransientMultiFieldFESpace === MultiFieldFESpace`.
-"""
-velocity_pressure_space(Vu, Qp, backend::Symbol) =
-    MultiFieldFESpace([Vu, Qp]; style=multifield_style(backend))
 
 #############################################################################
 # Steady solver
@@ -217,9 +210,9 @@ end
 
 function solve_inc_primal_steady(prob::AdjFEProblem, simcase::Airfoil, filename, uh00, ph00, solverp::AdjointSolverParameters)
     D = space_dim(simcase)
-    (; order, Ω, dΩ) = prob
+    (; order, Ω) = prob
     (; u_in) = physical_params(simcase)
-    (; linear_backend, picard) = solverp
+    (; picard) = solverp
 
     V, Q = create_primal_spaces(prob.model, simcase)
 
@@ -229,12 +222,12 @@ function solve_inc_primal_steady(prob::AdjFEProblem, simcase::Airfoil, filename,
     U = TrialFESpace(V, [u0, u0, u_walls])
     P = TrialFESpace(Q, [0.0])
 
-    Y = velocity_pressure_space(V, Q, linear_backend)
-    X = velocity_pressure_space(U, P, linear_backend)
+    Y = MultiFieldFESpace([V, Q])
+    X = MultiFieldFESpace([U, P])
 
-    # the :block backend assembles a pressure Schur approximation over dΩ
-    ctx = solver_context(simcase, dΩ, P, Q; transient=false)
-    solver = LinearFESolver(linear_solver(linear_backend, ctx))
+    # one PETSc matrix for every sweep: each copies its values in place
+    lsolver = coupled_solver(Y, D)
+    solver = LinearFESolver(lsolver)
 
     uh = interpolate(u0, U)
     ph = interpolate(0.0, P)
@@ -265,6 +258,7 @@ function solve_inc_primal_steady(prob::AdjFEProblem, simcase::Airfoil, filename,
             break
         end
     end
+    release!(lsolver)
     report = (; status, iterations=length(residuals), rel_du, rel_dp, residuals)
     log_picard(report, picard)
 

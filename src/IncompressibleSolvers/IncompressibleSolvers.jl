@@ -10,32 +10,31 @@ using VMSAdjoint.ParametersAdj
 using SegregatedVMSSolver: WallForce
 using SegregatedVMSSolver: setup_case, solve_case, FieldSeries, read_fields, read_fields_info
 using SegregatedVMSSolver.Equations: has_reynolds_stress
+# SVMS's PETSc setup: the in-place update of the matrix, its solve, the destruction of PETSc objects
+using SegregatedVMSSolver.SolverOptions: VMSPETScNS, create_PETSc_setup, destroy_petsc_objects
 
 using Gridap
 using Gridap.Algebra
 using Gridap.FESpaces
-using Gridap.MultiField: BlockMultiFieldStyle, ConsecutiveMultiFieldStyle
 
 using GridapPETSc
 using MPI
-using PartitionedArrays: PVector, getany, partition, own_values
+using PartitionedArrays: PVector, getany, partition, own_values, own_to_local, own_to_global
 using GridapDistributed: local_views, get_cell_gids
 
-using GridapSolvers
-using GridapSolvers.BlockSolvers: BlockTriangularSolver, BiformBlock, LinearSystemBlock
-using GridapSolvers.LinearSolvers: FGMRESSolver
-
-using Statistics
-using Parameters
-using LinearAlgebra: norm, lu
+using LinearAlgebra: norm
 
 
-export SolverContext
-export linear_solver
+export FieldSplitRows
+export field_split_rows
+include("PETScFieldSplit.jl")
+
+export CoupledPETScSolver
+export coupled_solver
 export with_petsc
 export check_petsc_objects
 export petsc_objects_left
-include("LinearSolverBackends.jl")
+include("PETScSolver.jl")
 
 export march_frozen_theta
 include("TransientSolve.jl")

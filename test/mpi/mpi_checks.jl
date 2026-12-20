@@ -18,9 +18,9 @@
 # What a run computes, on the baseline mesh:
 # - the mesh motion to a design (Verification 3): the coordinates of every
 #   cell's nodes, in the order of the global cell ids;
-# - the steady gradient with VA's Picard primal (Verification 2): the adjoint
-#   solved by `:cpu` (UMFPACK on the matrix gathered on MAIN: exact) and by
-#   `:petsc` (GMRES, additive Schwarz with LU blocks: iterative);
+# - the steady gradient with VA's Picard primal (Verification 2), both solved
+#   by PETSc (GMRES, additive Schwarz with LU blocks: on one process one block,
+#   a direct solve; iterative on several), VA's only solver since 2026-12-20;
 # - SVMS's steady primal, and the unsteady adjoint on SVMS's unsteady primal
 #   warm-started from it, with its gradient accumulated over the window;
 # - the separate jobs against one design in this process (Verification 5),
@@ -90,36 +90,30 @@ function run_checks()
         end
         steady = coarse_case(TimeParameters(dt=0.05, tF=0.5))
         am = AirfoilModel(rbfd, msh, steady)
-        solverp_cpu = AdjointSolverParameters()
-        solverp_petsc = AdjointSolverParameters(linear_backend=:petsc)
+        solverp = AdjointSolverParameters()
 
         # Verification 3: the mesh motion
-        t = @elapsed model1 = with_petsc(solverp_cpu; stage="the mesh motion") do
+        t = @elapsed model1 = with_petsc(solverp; stage="the mesh motion") do
             first(deform_airfoil_mesh(am, airfoil_points(with_design_parameters(rbfd, w)), steady))
         end
         @info_main "mesh motion on $NP processes: $(round(t, digits=1)) s"
         results["mesh_coordinates"] = cell_coordinates(model1)
         results["mesh_fingerprint"] = IT.mesh_fingerprint(am.problem.model, model1)
 
-        # Verification 2: the steady gradient, Picard primal
+        # Verification 2: the steady gradient, Picard primal (each opens a PETSc session of its own)
         t = @elapsed begin
-            primal = solve_inc_primal(am, steady, :steady; solverp=solverp_cpu)
+            primal = solve_inc_primal(am, steady, :steady; solverp)
             _, CDCL = obj_fun(am, steady, primal.uh, primal.ph, ThickPenalty(active=false), J)
             adj_bc = -dJobj_fun(J, CDCL)
-            ϕ_cpu = solve_inc_adj(am, steady, adj_bc, :steady, primal.uh, primal.ph; solverp=solverp_cpu).ϕu
-            grad_cpu = compute_gradient(am, rbfd, steady, primal.uh, ϕ_cpu)
-            grad_petsc = with_petsc(solverp_petsc; stage="the PETSc adjoint") do
-                ϕ = solve_inc_adj(am, steady, adj_bc, :steady, primal.uh, primal.ph; solverp=solverp_petsc).ϕu
-                compute_gradient(am, rbfd, steady, primal.uh, ϕ)
-            end
+            ϕ = solve_inc_adj(am, steady, adj_bc, :steady, primal.uh, primal.ph; solverp).ϕu
+            grad_picard = compute_gradient(am, rbfd, steady, primal.uh, ϕ)
         end
-        @info_main "steady Picard gradient on $NP processes: $(round(t, digits=1)) s; :petsc against :cpu " *
-                   "$(relerr(grad_petsc, grad_cpu)) (relative)"
-        results["picard_CDCL"], results["picard_grad_cpu"], results["picard_grad_petsc"] = CDCL, grad_cpu, grad_petsc
+        @info_main "steady Picard gradient on $NP processes: $(round(t, digits=1)) s"
+        results["picard_CDCL"], results["picard_grad"] = CDCL, grad_picard
 
         # SVMS's steady primal, then the unsteady adjoint on SVMS's unsteady primal
         t = @elapsed begin
-            svms = with_petsc(solverp_cpu; stage="the steady SVMS primal") do
+            svms = with_petsc(solverp; stage="the steady SVMS primal") do
                 solve_svms_primal(am, steady, :steady; dir=joinpath(rundir, "svms_steady"))
             end
             _, CDCL_svms = obj_fun(am, steady, svms.uh, svms.ph, ThickPenalty(active=false), J)
@@ -185,14 +179,12 @@ if NP > 1
         @testset "$NP processes against one" begin
             @test dx < 1e-12                                                   # Verification 3
             @test IT.fingerprints_match(fp, fp1)   # what the separate jobs check, here across process counts
-            # Verification 2. Exact solves (UMFPACK on the gathered matrix), but another
-            # DOF numbering on another number of parts: other pivots, a round-off of the
-            # order of the conditioning, carried through the Picard sweeps (CL 1.3e-9, 2026-12-19)
+            # Verification 2. PETSc's solves: direct on one process (ASM with one LU block),
+            # iterative on several (rtol 1e-12), in the Picard sweeps and in the adjoint. Until
+            # 2026-12-20 the primal was solved by UMFPACK on the gathered matrix (CL 1.3e-9 from
+            # one process) and the PETSc adjoint was 3.0e-8 off on two processes, 2.6e-8 on four
             @test compare("picard_CDCL") < 1e-7
-            @test compare("picard_grad_cpu") < 1e-7
-            # The iterative adjoint solve (rtol 1e-12; on one process ASM + LU is direct):
-            # 3.0e-8 on two processes, 2.6e-8 on four (2026-12-19)
-            @test compare("picard_grad_petsc") < 1e-6
+            @test compare("picard_grad") < 1e-6
             # Everything on SVMS's primal: its solves are iterative on several processes
             # (rtol 1e-10, svms_petsc_options), up to 1.4e-6 on four (2026-12-19). The
             # bound is the acceptance test's reproduction tolerance (rtol 1e-5)

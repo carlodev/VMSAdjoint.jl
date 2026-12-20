@@ -9,7 +9,27 @@
 
 using Gridap
 using Gridap.FESpaces
-using VMSAdjoint.IncompressibleSolvers: march_frozen_theta
+using VMSAdjoint.IncompressibleSolvers: march_frozen_theta, release!
+using LinearAlgebra: norm
+import Gridap.Algebra: symbolic_setup, numerical_setup, numerical_setup!, solve!
+
+# A linear solver that counts its numerical setups, their updates and its solves
+struct CountingSolver{S} <: Gridap.Algebra.LinearSolver
+    solver::S
+    counts::Dict{Symbol,Int}
+end
+struct CountingSS{S} <: Gridap.Algebra.SymbolicSetup
+    ss::S
+    counts::Dict{Symbol,Int}
+end
+struct CountingNS{N} <: Gridap.Algebra.NumericalSetup
+    ns::N
+    counts::Dict{Symbol,Int}
+end
+symbolic_setup(s::CountingSolver, A::AbstractMatrix) = CountingSS(symbolic_setup(s.solver, A), s.counts)
+numerical_setup(ss::CountingSS, A::AbstractMatrix) = (ss.counts[:setup] += 1; CountingNS(numerical_setup(ss.ss, A), ss.counts))
+numerical_setup!(ns::CountingNS, A::AbstractMatrix) = (ns.counts[:update] += 1; numerical_setup!(ns.ns, A); ns)
+solve!(x::AbstractVector, ns::CountingNS, b::AbstractVector) = (ns.counts[:solve] += 1; solve!(x, ns.ns, b))
 
 @testset "march_frozen_theta" begin
     model = CartesianDiscreteModel((0, 1, 0, 1), (4, 4))
@@ -71,10 +91,45 @@ using VMSAdjoint.IncompressibleSolvers: march_frozen_theta
         @test nrefresh[] == cld(nsteps, freq)
     end
 
+    # one numerical setup per chunk (for PETSc: one preconditioner setup, the LU factorizations of
+    # additive Schwarz or the blocks of a field split), never updated within the chunk, one solve per step
+    counts = Dict(:setup => 0, :update => 0, :solve => 0)
+    march_frozen_theta(make_op, CountingSolver(LUSolver(), counts), U, make_x0(), t0, tF, dt, θ, 4;
+        on_step! = (_s, _t, _uh) -> nothing, refresh! = (_s, _v) -> nothing, label="test")
+    @test counts == Dict(:setup => cld(nsteps, 4), :update => 0, :solve => nsteps)
+
     # freq <= 0 is clamped to 1 rather than looping forever
     steps = Int[]
     march_frozen_theta(make_op, LUSolver(), U, make_x0(), t0, tF, dt, θ, 0;
         on_step! = (step, _t, _uh) -> push!(steps, step),
         refresh! = (_s, _v) -> nothing, label="test")
     @test steps == collect(1:nsteps)
+end
+
+@testset "march_frozen_theta on VA's PETSc solver" begin
+    # The chunks share one PETSc matrix and KSP: each copies its values in place (SVMS's
+    # numerical_setup!). A diffusivity that changes at every chunk gives every chunk other matrix
+    # values, and the march must match UMFPACK's (on one process additive Schwarz has one block, an LU)
+    model = CartesianDiscreteModel(va_parts(), (1, 1), (0, 1, 0, 1), (4, 4))
+    V = TestFESpace(model, ReferenceFE(lagrangian, Float64, 1); conformity=:H1, dirichlet_tags="boundary")
+    U = TransientTrialFESpace(V, t -> (x -> 0.0))
+    dΩ = Measure(Triangulation(model), 2)
+    t0, tF, dt, θ, freq = 0.0, 0.6, 0.05, 0.5, 4
+    function march(solver)
+        κ = Ref(1.0)
+        make_op() = (k = κ[]; TransientLinearFEOperator(((t, u, v) -> ∫(k * (∇(u) ⋅ ∇(v)))dΩ, (t, u, v) -> ∫(u * v)dΩ),
+            (t, v) -> ∫(1.0 * v)dΩ, U, V; constant_forms=(true, true)))
+        x0 = interpolate_everywhere(x -> sin(pi * x[1]) * sin(pi * x[2]), U(t0))
+        xF = march_frozen_theta(make_op, solver, U, x0, t0, tF, dt, θ, freq;
+            on_step! = (_s, _t, _x) -> nothing, refresh! = (_s, _v) -> (κ[] *= 1.5), label="test")
+        return copy(get_free_dof_values(xF))
+    end
+    x_exact = march(LUSolver())
+    with_petsc(AdjointSolverParameters()) do
+        s = CoupledPETScSolver()
+        x = march(s)
+        @test s.setups == cld(round(Int, (tF - t0) / dt), freq)   # one numerical setup per chunk, one matrix
+        @test norm(x - x_exact) < 1e-10 * norm(x_exact)
+        release!(s)
+    end
 end

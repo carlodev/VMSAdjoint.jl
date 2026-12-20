@@ -69,7 +69,9 @@ meshp = MeshParameters((1,1), 2, meshinfo)
 exportp = ExportParameters(vtu_interval=1, printinitial=true,printmodel=true,name_tags=["airfoil"], fieldexport=[["uh","ph","friction"]])
 
 # SegregatedVMSSolver solves the primal: svms_petsc_options() are PETSc options of its
-# velocity and pressure solves that work on these meshes (its defaults do not converge)
+# velocity and pressure solves that work on these meshes (its defaults do not converge).
+# θ and matrix_freq_update are the unsteady adjoint's too: it updates its matrix as the
+# primal does, every matrix_freq_update steps
 solverp = SolverParameters(θ=1.0, matrix_freq_update=4, petsc_options=svms_petsc_options())
 
 simparams = SimulationParameters(timep,physicalp,solverp,exportp)
@@ -87,10 +89,10 @@ end
 ```
 
 Now we define the adjoint solver, where there are many customizable options, see `AdjSolver` in `src/ParametersAdj/ParamsCore.jl`.
-VA's own solver settings (linear backend, unsteady adjoint chunk length, Picard loop of the steady primal) are an `AdjointSolverParameters`.
+VA's own solver settings (the PETSc options of the adjoint and of the mesh motion, the adjoint's start-up steps, the Picard loop of the steady primal) are an `AdjointSolverParameters`.
 The primal of every design is SegregatedVMSSolver's (`AdjSolver(primal = :svms)`, the default), warm-started from the previous design's fields; `primal = :picard` is VA's own steady primal, kept to verify gradients.
 ```julia
-adj_solver = AdjSolver(δ=0.0001, solverp=AdjointSolverParameters(linear_backend=:cpu))
+adj_solver = AdjSolver(δ=0.0001, solverp=AdjointSolverParameters())
 
 ```
 
@@ -217,11 +219,11 @@ with MPI.jl's `mpiexec`:
 SegregatedVMSSolver writes one field file per process, which the adjoint reads
 back on the same partition: a separate adjoint job (`adjoint_job`) runs on as
 many processes as its primal job. Files, Gmsh and logs are handled by the first
-process. The PETSc solves (`AdjointSolverParameters(linear_backend = :petsc)`,
-the mesh motion, SegregatedVMSSolver's solves with `svms_petsc_options()`) are
+process. Every linear system is solved by PETSc, distributed over the processes:
+the adjoint and VA's steady primal (`AdjointSolverParameters.petsc_options`), the
+mesh motion, SegregatedVMSSolver's solves (`svms_petsc_options()`). They are
 Krylov methods with additive Schwarz or multigrid preconditioners, with no
-parallel direct solver; the default `:cpu` backend gathers the adjoint matrix on
-the first process for an exact solve, for verification.
+parallel direct solver.
 `test/mpi/run_mpi_checks.jl` compares runs on one and on two processes.
 
 ## Tests
