@@ -38,10 +38,11 @@ num_ranks() = (init_mpi(); MPI.Comm_size(MPI.COMM_WORLD))
 """
     i_am_main_rank() -> Bool
 
-Whether this process is MAIN, rank 0 of `MPI.COMM_WORLD` (true before MPI is initialized: then there is one
-process). File writes, Gmsh and logs happen there only.
+Whether this process is MAIN, rank 0 of `MPI.COMM_WORLD`. File writes, Gmsh and logs happen there only.
+Initializes MPI if it is not yet: before, a process cannot know its rank (until 2026-12-19 every process
+answered true then, and the first logs of a run on several processes were printed by every rank).
 """
-i_am_main_rank() = !MPI.Initialized() || MPI.Comm_rank(MPI.COMM_WORLD) == 0
+i_am_main_rank() = (init_mpi(); MPI.Comm_rank(MPI.COMM_WORLD) == 0)
 
 const PARTS = Ref{Any}(nothing)
 
@@ -64,22 +65,50 @@ end
     @info_main msg [key = value ...]
     @warn_main msg [key = value ...]
 
-`@info` and `@warn`, on MAIN only (rank 0). Every rank evaluates nothing of the message elsewhere.
+`@info` and `@warn`, printed by MAIN only (rank 0). Every rank evaluates the message and the
+values, as it runs every other line, so a message may contain a collective call (`on_main`,
+`global_sum`, `sum` of a distributed integral, `norm` of a distributed vector). Every value in
+it must therefore exist on every rank: the result of [`on_main_only`](@ref), for instance, is
+`nothing` off MAIN.
 
-So never put a collective call in the message (`on_main`, `global_sum`, `sum` of a distributed
-integral, `norm` of a distributed vector): it would run on MAIN alone, and MAIN's next
-collective would pair with another call on the other ranks. Compute the value first, then log
-it. Seen in phase 5: an `on_main` inside the message made the next `PetscInitialize` fail on
-the other ranks (MPI error "Invalid buffer pointer").
+Until 2026-12-19 the other ranks skipped the message: a collective call in it ran on MAIN
+alone, and MAIN's next collective paired with another call on the other ranks (seen in phase
+5: an `on_main` in a message made the next `PetscInitialize` fail on the other ranks, MPI error
+"Invalid buffer pointer").
 """
 macro info_main(args...)
-    f = GlobalRef(@__MODULE__, :i_am_main_rank)
-    return esc(Expr(:&&, Expr(:call, f), Expr(:macrocall, Symbol("@info"), __source__, args...)))
+    return log_on_main(Symbol("@info"), __source__, args)
 end
 
 macro warn_main(args...)
-    f = GlobalRef(@__MODULE__, :i_am_main_rank)
-    return esc(Expr(:&&, Expr(:call, f), Expr(:macrocall, Symbol("@warn"), __source__, args...)))
+    return log_on_main(Symbol("@warn"), __source__, args)
+end
+
+# Evaluate the message and the values on every rank, in a scope of their own, then log on MAIN.
+# The keys of the log record are those the plain macro would give: `key = value` keeps its key,
+# a bare variable `x` is logged as `x = value`.
+function log_on_main(logmacro::Symbol, source::LineNumberNode, args::Tuple)
+    main = GlobalRef(@__MODULE__, :i_am_main_rank)
+    evaluated, logged = Expr[], Any[]
+    for (k, a) in enumerate(args)
+        if a isa Expr && a.head === :(=) && a.args[1] isa Symbol
+            v = gensym(a.args[1])
+            push!(evaluated, :($v = $(a.args[2])))
+            push!(logged, Expr(:(=), a.args[1], v))
+        elseif k > 1 && a isa Symbol
+            v = gensym(a)
+            push!(evaluated, :($v = $a))
+            push!(logged, Expr(:(=), a, v))
+        elseif k == 1
+            v = gensym(:msg)
+            push!(evaluated, :($v = $a))
+            push!(logged, v)
+        else
+            throw(ArgumentError("@info_main/@warn_main take a message, then `key = value` or bare variables; got $a"))
+        end
+    end
+    logcall = Expr(:macrocall, logmacro, source, logged...)
+    return esc(Expr(:let, Expr(:block), Expr(:block, evaluated..., Expr(:&&, Expr(:call, main), logcall), nothing)))
 end
 
 "Collective. The sum over the ranks of `x` (a number or an array of numbers), on every rank."

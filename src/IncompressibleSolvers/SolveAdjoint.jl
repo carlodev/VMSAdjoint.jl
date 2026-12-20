@@ -97,7 +97,9 @@ start-up transient sits at the *end* of the physical record, in
 `t ∈ (tF - adj_transient_steps·dt, tF]`, with `adj_transient_steps =
 solverp.transient_steps`. Those steps are excluded both from the
 time-average of the adjoint fields and from the gradient, so that
-the two are averaged over the same physical window.
+the two are averaged over the same physical window. The march starts from
+ψ = 0 in the domain, with the force direction on the airfoil
+([`adjoint_terminal_velocity`](@ref)).
 
 `adj_transient_steps` is a convergence parameter, not a physical constant: how
 long the adjoint takes to forget its terminal condition depends on the flow and
@@ -142,7 +144,7 @@ function solve_inc_adj_unsteady(prob::AdjFEProblem, simcase::Airfoil, d_boundary
     Y_adj = velocity_pressure_space(V_adj, Q_adj, linear_backend)
     X_adj = velocity_pressure_space(U_adj, P_adj, linear_backend)
 
-    uh0_adj = interpolate(u0(t0), U_adj(t0))
+    uh0_adj = adjoint_terminal_velocity(U_adj(t0), D)
     ph0_adj = interpolate(p0(t0), P_adj(t0))
 
     xh0_adj = interpolate([uh0_adj, ph0_adj], X_adj(t0))
@@ -270,6 +272,21 @@ function solve_inc_adj_unsteady(prob::AdjFEProblem, simcase::Airfoil, d_boundary
 
     return (; ϕu, ϕp, gradient)
 end
+
+"""
+    adjoint_terminal_velocity(U, D) -> FEFunction
+
+The adjoint velocity where the backward march starts (physical time `tF`):
+zero at every free DOF, and the Dirichlet values of `U` on the boundary (the
+force direction on `airfoil`, zero on `outlet` and `limits`).
+
+The objective is averaged in time and has no term at `tF`, so the adjoint's
+terminal condition is ψ(tF) = 0 in the domain; the force direction on the
+airfoil is its boundary condition at every step. Until 2026-12-19 the march
+started from the airfoil's value everywhere in the domain, a field that only
+the discarded start-up steps (`transient_steps`) kept out of the averages.
+"""
+adjoint_terminal_velocity(U, D::Integer) = interpolate(VectorValue(zeros(D)...), U)
 
 "`a += b` on the values each rank owns (a PartitionedArrays `PVector`, or a plain vector on one part)."
 add_own_values!(a::PVector, b::PVector) = (map((x, y) -> x .+= y, own_values(a), own_values(b)); a)

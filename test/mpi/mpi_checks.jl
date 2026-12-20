@@ -81,6 +81,9 @@ function run_checks()
     on_main(() -> mkpath(rundir))
     msh = joinpath(OUT, "baseline.msh")
     results = Dict{String,Any}()
+    # A collective call in a log message: every rank evaluates it, so the collectives after it
+    # stay matched (until 2026-12-19 only MAIN did, and the next collective failed or hung)
+    @info_main "mpi_checks on $(global_sum(1)) processes"
     cd(rundir) do
         on_main() do
             isfile(msh) || cp(mesh_airfoil(rbfd, meshinfo; name="baseline"), msh)

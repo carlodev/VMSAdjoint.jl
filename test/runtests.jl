@@ -19,6 +19,24 @@ using VMSAdjoint.IncompressibleSolvers: picard_stalled, picard_status
         @test f(12.5)(VectorValue(0.3, 0.4)) == VectorValue(1.0, 2.0)
     end
 
+    @testset "logging on MAIN" begin
+        # every rank evaluates the message and the values (a collective call in them stays
+        # matched across the ranks: test/mpi/mpi_checks.jl); MAIN logs them
+        n = Ref(0)
+        count!() = (n[] += 1; n[])
+        @test_logs (:info, "evaluated 1") @info_main "evaluated $(count!())"
+        @test n[] == 1
+        lb, ub = [0.0], [1.0]
+        logger = Test.TestLogger()
+        Base.with_logger(logger) do
+            @warn_main "bounds" lb x = 2 * ub[1]
+        end
+        r = only(logger.logs)
+        @test r.level == Base.CoreLogging.Warn && r.message == "bounds"
+        @test r.kwargs[:lb] == [0.0] && r.kwargs[:x] == 2.0   # the keys of the plain macro
+        @test_throws Exception macroexpand(@__MODULE__, :(@info_main "message" f(1)))   # neither key = value nor a variable
+    end
+
     @testset "Dirichlet helpers" begin
         # 2-component adjoint BC zero-padded to the spanwise direction
         @test boundary_vector([1.5, -2.0], 2) == VectorValue(1.5, -2.0)

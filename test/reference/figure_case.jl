@@ -55,7 +55,9 @@ const FIGURE_MESH = Dict(:va => joinpath(FIGURE_DIR, "figure_mesh.msh"),
 # Steady: dt enters only the stabilization. Unsteady: the primal settles by
 # t ≈ 10, so the window starts there; with tF = 19 the adjoint has had
 # τ = tF - t ∈ [6, 9] over it. With the adjoint's full Dirichlet on `limits`
-# (phase 4) that is enough: the CD gradient is within 2 % of the steady one.
+# (phase 4) and its zero start (2026-12-19) that is enough: on the steady flow
+# frozen in time, the CD and CL gradients over that window are within 0.5 % and
+# 1.4 % of the steady ones (1.9 % and 5.5 % with the former start).
 # Until phase 3 (u_y only on limits) it was 28 % off and needed τ ≳ 20.
 # README.md, "Time window of the unsteady run" and its phase 4 correction.
 time_parameters(mode::Symbol) =
@@ -187,8 +189,9 @@ const BASELINE_RTOL = 1e-5
 # 2026-12-18 (phase 4): steady against the figure, CD and CL within 0.8 %,
 # gradient 2.49 % (CD) and 8.66 % (CL) in relative L2, no sign change;
 # unsteady against the steady baseline, CD +0.3 %, CL +1.6 %, gradient 1.9 %
-# and 5.5 %. The limits leave room for the meshes' noise (README.md) and the
-# changes the phases make to the method.
+# and 5.5 %; 0.58 % and 1.44 % since the zero terminal condition (2026-12-19,
+# CD and CL unchanged). The limits leave room for the meshes' noise
+# (README.md) and the changes the phases make to the method.
 const REFERENCE_TOL = (coefficients=0.02, gradient=0.10)
 
 """
