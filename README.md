@@ -5,22 +5,61 @@
   </picture>
 </p>
 
+**Documentation**
+
+[![](https://img.shields.io/badge/docs-stable-blue.svg)](https://carlodev.github.io/VMSAdjoint.jl/stable/)
+[![](https://img.shields.io/badge/docs-dev-blue.svg)](https://carlodev.github.io/VMSAdjoint.jl/dev/)
 [![Build Status](https://github.com/carlodev/VMSAdjoint.jl/actions/workflows/CI.yml/badge.svg?branch=main)](https://github.com/carlodev/VMSAdjoint.jl/actions/workflows/CI.yml?query=branch%3Amain)
 
+*Aerodynamic shape optimization of airfoils in Julia, with the adjoint of the Variational MultiScale (VMS) finite element method.*
 
-## How to use the package:
+![Placeholder: an optimization with VMSAdjoint.jl](docs/src/assets/uhadj.png)
 
-## Tutorial
-In this tutorial we are going to see how to obtain the sensitivities on a NACA 0012 airfoil using the Variational MultiScale Adjoint.
+## Introduction
 
-Start loading the packages
+VMSAdjoint.jl optimizes the shape of an airfoil in incompressible flow. For each design it solves the flow (the primal) and its adjoint with the finite element method, and gets the gradient of an objective `J(CD, CL)` with respect to all the design parameters as integrals over the airfoil surface. [NLopt](https://github.com/JuliaOpt/NLopt.jl) then updates the design.
+
+The primal is solved by SegregatedVMSSolver.jl, the airfoil is parametrized with AirfoilTools.jl and meshed with AirfoilGmsh.jl (see [Ecosystem](#ecosystem)). The whole workflow runs in parallel with MPI.
+
+## Installation
+
+The package is not registered yet, and neither are the current versions of the packages it builds on. It needs Julia 1.12 (tested on 1.12.6). Clone the four repositories side by side, as the `[sources]` of [Project.toml](Project.toml) expect them:
+
+```bash
+git clone -b integration https://github.com/carlodev/VMSAdjoint.jl VMSAdjoint
+git clone -b integration https://github.com/carlodev/SegregatedVMSSolver.jl SegregatedVMSSolver.jl
+git clone -b integration https://github.com/carlodev/AirfoilTools.jl AirfoilTools
+git clone -b integration https://github.com/carlodev/AirfoilGmsh.jl AGmsh
+cd VMSAdjoint
+julia --project=. -e 'using Pkg; Pkg.instantiate()'
+```
+
+The folder names matter. GridapPETSc is pinned to version 0.5.3 and must stay there.
+
+Once the packages are released, it will be installable with:
+
+```julia
+using Pkg
+Pkg.add(url="https://github.com/carlodev/VMSAdjoint.jl")
+```
+
+### Recommended software
+
+- [ParaView](https://www.paraview.org/), free, to visualize the results (`.vtu`, `.pvtu` files).
+- [Gmsh](https://gmsh.info/), free, to inspect the meshes. It is not needed to create them: AirfoilGmsh.jl comes with the Gmsh library.
+
+## Quick start
+
+The sensitivities of a NACA 0012 airfoil with the Variational MultiScale adjoint, and its optimization. Run from the root of the repository.
+
+Load the packages:
 ```julia
 using AirfoilTools
 using VMSAdjoint
 using SegregatedVMSSolver.ParametersDef
 ```
 
-Define the physical parameters of the simulation
+Define the physical parameters of the simulation:
 ```julia
 fname = "examples/n0012.csv" #file name with the coordinates to load
 AoA = 2.5 #angle of attack, in degrees
@@ -46,14 +85,13 @@ rbfg = RBFGeometry(control_points,RBFfun)
 rbfd = RBFDesign(rbfg, ap0)
 ```
 
-We econde the values of the simulation.
+Set up the flow case: discretization, mesh, time and solver parameters.
 ```julia
 
 sprob = StabilizedProblem(VMS(order))
 
 physicalp = PhysicalParameters(Re=Re, u_in=uin)
 timep = TimeParameters(dt=0.05, tF=1.0, time_window=(0.8, 1.0)) #the time-window define the time-span for time-averaging
-
 
 # The mesh, made with AirfoilGmsh: triangles with a boundary layer inside an
 # unstructured far field (hybrid = true), 3 chords around the airfoil. A
@@ -79,16 +117,17 @@ simparams = SimulationParameters(timep,physicalp,solverp,exportp)
 airfoil_case = Airfoil(meshp,simparams,sprob)
 ```
 
-Now, the objective function is defined.  it only takes one argument [CD,CL], then you can define all the keywords you want. The boundary conditions are defined as -dJ/dCDCL
+Define the objective function. Its one argument is `[CD, CL]`; it can have any keywords. The boundary conditions of the adjoint follow from `-dJ/d[CD, CL]`.
 
 ```julia
-function J(CDCL; CLtarget=0.75)
+function J(CDCL)
     CD,CL=CDCL
-    return CD/CL  
-end  
+    return CD/CL
+end
 ```
 
-Now we define the adjoint solver, where there are many customizable options, see `AdjSolver` in `src/ParametersAdj/ParamsCore.jl`.
+Define the adjoint solver. It has many options, see `AdjSolver` in [`ParamsCore.jl`](src/ParametersAdj/ParamsCore.jl).
+
 VA's own solver settings (the PETSc options of the adjoint and of the mesh motion, the adjoint's start-up steps, its own `θ`, the Picard loop of the steady primal) are an `AdjointSolverParameters`.
 The primal of every design is SegregatedVMSSolver's (`AdjSolver(primal = :svms)`, the default), warm-started from the previous design's fields; `primal = :picard` is VA's own steady primal, kept to verify gradients.
 The adjoint's `.vtu` output is an `AdjointExportParameters`: the fields (`uh`, `ph`, `uhadj`, `phadj`) and the interval. The files go to `adjoint/` in the design's folder. Without them, the adjoint takes θ and the `.vtu` interval from the primal. The physical parameters, the time step and the time window are always the flow case's, shared by both.
@@ -98,7 +137,7 @@ adj_solver = AdjSolver(δ=0.0001, solverp=AdjointSolverParameters(θ=1.0),
 
 ```
 
-Then, we solve the problem. `(:unsteady, :steady)` means that the primal flow is solved as `unsteady`, and averaged over the time window, and the adjoint is solved as `steady` about that mean flow. `(:unsteady, :unsteady)` marches the adjoint backward over every time step of the primal. The adjoint needs the primal's time steps, so `(:steady, :unsteady)` is refused.
+Solve the optimization problem. `(:unsteady, :steady)` means that the primal flow is solved as `unsteady`, and averaged over the time window, and the adjoint is solved as `steady` about that mean flow. `(:unsteady, :unsteady)` marches the adjoint backward over every time step of the primal. The adjoint needs the primal's time steps, so `(:steady, :unsteady)` is refused.
 Each design writes its mesh and SegregatedVMSSolver's output (field files, logs, surface data) to `results/design_<k>/`, with a summary of plain values (`summary.jld2`: the airfoil, the weights, the objective, the gradient, and Cp and Cf on each side), and one line to `results/history.csv`. Load the summaries in the REPL with `load_design("results", k)` or `load_designs("results")`; `summary_airfoil(r)` gives the airfoil to replot.
 
 ```julia
@@ -112,6 +151,8 @@ instead of being remeshed: Gmsh's unstructured meshes are not deterministic,
 and two meshings of one airfoil differ more than a gradient step does. A design
 that the mesh cannot follow is remeshed.
 
+### Your own mesh
+
 To start from a mesh of your own, give it to `AirfoilModel`: a `.geo` written
 by AirfoilGmsh, a `.msh` of the airfoil at the case's angle of attack, or a
 Gridap model.
@@ -120,17 +161,42 @@ am = AirfoilModel(rbfd, airfoil_case)                    # meshed with AirfoilGm
 am = AirfoilModel(rbfd, "MeshFiles/my_mesh.msh", airfoil_case)
 ```
 
+## Features
 
+- **Designs**: RBF control points, Hicks-Henne bumps and CST, from AirfoilTools.jl, with bounds, a thickness penalty and, for RBF, optional regularization.
+- **Objectives**: any differentiable function of `CD` and `CL`.
+- **Solution modes** `(primal, adjoint)`: `(:steady, :steady)`, `(:unsteady, :steady)` and `(:unsteady, :unsteady)`.
+- **Gradient**: one surface integral per design parameter, with no step size; finite differences are available to verify it.
+- **Meshes**: structured C-meshes or hybrid boundary-layer meshes, meshed once and deformed with the design.
+- **Parallel**: every model is split over the MPI processes; all linear systems are solved with PETSc.
+- **Output**: per design, the mesh, the flow and adjoint fields, the surface Cp and Cf, and a summary that loads back in the REPL.
 
+Only 2D airfoils are supported for now.
 
-### Adjoint Simulation
-Look at the example `examples/EX_Sensitivity_MeshTypes_Robustness.jl`, and at
-`test/steady_workflow.jl`, the steady workflow written as an example.
+## Examples
 
-### Finite Difference
-Look at the example `examples/FD_tri.jl`.
+Ready-to-run scripts are in [`examples/`](examples/).
 
-Older examples are in `examples/legacy/`; they use APIs that no longer exist.
+| Script | What it shows |
+|:--|:--|
+| [EX_Optimization_RBF_Steady.jl](examples/EX_Optimization_RBF_Steady.jl) | Steady optimization of an RBF design: the options of the design and of the optimizer |
+| [EX_Optimization_HicksHenne_Unsteady.jl](examples/EX_Optimization_HicksHenne_Unsteady.jl) | Unsteady optimization with vortex shedding: the options of the flow and of the solvers |
+| [EX_Optimization_Primal_Adjoint.jl](examples/EX_Optimization_Primal_Adjoint.jl) | The steps of one optimization: mesh, primal, objective, adjoint, gradient |
+| [EX_Sensitivity_MeshTypes_Robustness.jl](examples/EX_Sensitivity_MeshTypes_Robustness.jl) | The adjoint gradient on a structured and on a hybrid mesh |
+| [FD_tri.jl](examples/FD_tri.jl) | Finite-difference gradient, to check the adjoint one |
+| [EX_Design_RBF.jl](examples/EX_Design_RBF.jl), [EX_Design_HicksHenne.jl](examples/EX_Design_HicksHenne.jl) | How the airfoil and the mesh move with the design parameters |
+| [EX_Compare_Parametrizations.jl](examples/EX_Compare_Parametrizations.jl) | RBF, Hicks-Henne and CST side by side |
+| [EX_Mesh_Deformation.jl](examples/EX_Mesh_Deformation.jl) | How the mesh follows the airfoil |
+
+[`test/steady_workflow.jl`](test/steady_workflow.jl) is the steady workflow on a coarse mesh, written as an example. The scripts in `examples/legacy/` use APIs that no longer exist.
+
+### Figures
+
+<!-- Replace the placeholders with figures of the results -->
+
+| ![](docs/src/assets/placeholder.svg) Flow and adjoint fields | ![](docs/src/assets/placeholder.svg) Surface sensitivity |
+|:---:|:---:|
+| ![](docs/src/assets/placeholder.svg) **Optimized airfoil** | ![](docs/src/assets/placeholder.svg) **Optimization history** |
 
 ## How the gradient is computed
 
@@ -193,23 +259,6 @@ the mesh y axis, with $V_i \cdot n$ taken as $\pm\varphi_i$ on its side tag,
 the size of the move, not projected on the normal (`test/reference/README.md`,
 "The RBF parameter changed meaning in AirfoilTools v2").
 
-
-
-
-
-## Installation
-The package has not been registered yet so you can install it as:
-```julia
-using Pkg
-Pkg.add(url="https://github.com/carlodev/VMSAdjoint.jl")
-```
-### Packages recommendation
-
-https://github.com/carlodev/SegregatedVMSSolver.jl#Update-deps
-https://github.com/carlodev/AirfoilTools.jl#master
- 
-They will published soon - they are still under development
-
 ## Running on several processes
 
 VMSAdjoint is distributed: every model is split over the MPI processes, one
@@ -230,7 +279,9 @@ parallel direct solver.
 
 ## Tests
 
-    julia +1.12.6 --startup-file=no --project=. -e 'using Pkg; Pkg.test()'
+```bash
+julia +1.12.6 --startup-file=no --project=. -e 'using Pkg; Pkg.test()'
+```
 
 Unit tests; `test/steady_workflow.jl`, the steady workflow on a coarse mesh
 (mesh, primal, adjoint, gradient), written as an example and runnable on its
@@ -241,8 +292,28 @@ run and against the figure itself. CI runs all of it on every push. The
 unsteady mode and the picture are run by hand with
 `test/reference/figure_case.jl` (see `test/reference/README.md`).
 
+## Ecosystem
+
+VMSAdjoint.jl is the top of a set of packages that can also be used on their own:
+
+| Package | Role in VMSAdjoint.jl |
+|:--|:--|
+| [SegregatedVMSSolver.jl](https://github.com/carlodev/SegregatedVMSSolver.jl) | Incompressible Navier–Stokes solver with SUPG and VMS stabilization: the primal flow, the surface data and the forces |
+| [AirfoilTools.jl](https://github.com/carlodev/AirfoilTools.jl) | Airfoil geometry and shape parametrization (RBF, Hicks-Henne, CST): the designs and their surface velocity |
+| [AirfoilGmsh.jl](https://github.com/carlodev/AirfoilGmsh.jl) | Parametric Gmsh meshes around airfoils: structured C-meshes and hybrid boundary-layer meshes |
+
+They build on the [Gridap](https://github.com/gridap/Gridap.jl) ecosystem: `GridapDistributed.jl` for the distributed meshes, `GridapPETSc.jl` for the solvers and `GridapGmsh.jl` for the Gmsh meshes. The parallel layer uses [MPI.jl](https://github.com/JuliaParallel/MPI.jl) and [PartitionedArrays.jl](https://github.com/fverdugo/PartitionedArrays.jl).
+
+## Citing
+
+VMSAdjoint.jl has no publication of its own yet. If you use it, please cite the solver of the primal flow and its method:
+
+- C. Brunelli. *SegregatedVMSSolver.jl: Linearized and Segregated Stabilized Solver for Large Eddy Simulation in Julia*. Journal of Open Source Software 10(110), 7564 (2025). [doi:10.21105/joss.07564](https://doi.org/10.21105/joss.07564)
+- C. Brunelli, M. Avirovic, B. Janssens, K. Hillewaert, B. G. Marinus, M. Runacres. *A Linearized and Segregated Variational Multiscale Method for Incompressible Flows*. International Journal for Numerical Methods in Fluids 98(6), 731–750 (2026). [doi:10.1002/fld.70062](https://doi.org/10.1002/fld.70062)
+
 ## Contributing
-It is a collaborative project open to contributions. You can:
-- Open a new issue
-- Contact the project administator
-- Open a PR with the contribution
+
+Contributions are welcome. You can:
+- open an issue;
+- open a pull request;
+- contact the maintainer.
