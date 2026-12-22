@@ -31,20 +31,20 @@ rbfd = RBFDesign(RBFGeometry(ControlPoints(control_px, control_px),
 AoA = 2.5
 h = 0.005   # node spacing on the airfoil of the hybrid mesh, beyond x = 0.07
 surface_nodes(x, y) = (k=findall(≥(0.07), x); round(Int, sum(hypot.(diff(x[k]), diff(y[k]))) / h) + 1)
-meshinfo = AirfoilMesh(DomainInfo(dimension=2, AoA=AoA, C=8.0, L=8.0, elements=:tri),
+meshinfo = AirfoilMesh(DomainInfo(dimension=2, AoA=AoA, C=3.0, L=3.0, elements=:tri),
     DomainMeshDivisions(inlet=DomainDivision(25, 1.0), vertical=DomainDivision(20, 1.15),
         shear=DomainDivision(25, 1.1), airfoil_top=DomainDivision(60, 1.0),
         airfoil_bottom=DomainDivision(35, 1.0)),
-    BoundaryLayer(H_levels=0.35, N_levels=50, G=1.15); folder="MeshFiles_structured_quad")
+    BoundaryLayer(H_levels=0.15, N_levels=10, G=1.12); folder="MeshFiles_structured_quad")
 
 # ---------------------------------------------------------------------------
 # Flow and solver parameters (shared by both meshes)
 # ---------------------------------------------------------------------------
 sprob = StabilizedProblem(VMS(2))
 physicalp = PhysicalParameters(Re=1000, u_in=[1.0, 0.0])
-timep = TimeParameters(dt=0.05, tF=19.0, time_window=(10.0, 13.0))   # see test/reference/README.md
+timep = TimeParameters(dt=0.05, tF=5.0, time_window=(3.0, 5.0))   # see test/reference/README.md
 solverp = SolverParameters(θ=1.0, matrix_freq_update=4, petsc_options=svms_petsc_options())   # SVMS's solves
-exportp = ExportParameters(vtu_interval=0, printinitial=false, printmodel=false,
+exportp = ExportParameters(vtu_interval=1, printinitial=false, printmodel=false,
     name_tags=["airfoil"], fieldexport=[["uh", "ph"]])
 
 # Solve mode: (primal, adjoint).
@@ -54,7 +54,7 @@ exportp = ExportParameters(vtu_interval=0, printinitial=false, printmodel=false,
 #                             time-averaged wall-shear correlation ⟨(∂v_t/∂n)(∂ψ_t/∂n)⟩,
 #                             keeping the primal–adjoint covariance term (Srinath &
 #                             Mittal, JCP 2010) that a product of time averages drops.
-timesol = (:steady, :steady)
+timesol = (:unsteady, :unsteady)
 
 # Objective: drag. The adjoint boundary value on the airfoil is -dJ/d[CD, CL].
 # (Try `8*(CD)^2 + (CL - 1.0)^2` for a lift-target inverse design instead.)
@@ -70,7 +70,7 @@ case = Airfoil(MeshParameters((1, 1), 2, meshinfo),
     SimulationParameters(timep, physicalp, solverp, exportp), sprob)
 am = AirfoilModel(rbfd, case)   # meshed with AirfoilGmsh, in meshinfo.folder
 
-primal = solve_primal(am, case, timesol[1]; primal= :picard, dir="primal_"*"structured_quad")
+primal = solve_primal(am, case, timesol[1]; primal= :svms, dir="primal_"*"structured_quad")
 (; uh, ph) = primal
 
 _, CDCL = obj_fun(am, case, uh, ph, thick_penalty, J)
