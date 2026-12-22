@@ -3,27 +3,30 @@
 #############################################################################
 
 """
-    force_reference(physicalp or case)
+    force_reference(prob::AdjFEProblem, case)
 
-The reference of the force coefficients, `C∞ = ½ c u∞²` (ρ = 1): the dynamic pressure times the chord. The
-coefficients ([`compute_airfoil_coefficients`](@ref)) and the gradient ([`sensitivity_integral`](@ref)) divide by it.
+The reference of the force coefficients, `C∞ = ½ c b u∞²` (ρ = 1): the dynamic pressure times the chord times the span
+`b` of the mesh (`prob.span`; 1 in 2D), as SVMS's. So the coefficients ([`compute_airfoil_coefficients`](@ref)) and
+the gradient ([`ShapeSensitivity`](@ref)), which divide by it, are per unit span in 3D.
 """
-force_reference(physicalp::PhysicalParameters) = 0.5 * physicalp.c * physicalp.u_in_mag^2
-force_reference(case::Airfoil) = force_reference(case.simulationp.physicalp)
+function force_reference(prob::AdjFEProblem, case::Airfoil)
+    (; c, u_in_mag) = physical_params(case)
+    return 0.5 * c * prob.span * u_in_mag^2
+end
 
 """
-    compute_airfoil_coefficients(uh, ph, sides, physicalp)
+    compute_airfoil_coefficients(uh, ph, prob::AdjFEProblem, case)
 
-Collective. Drag and lift summed over the `sides` of the airfoil (SVMS
-`WallForce`s, as in `AdjFEProblem.sides`), normalized by the dynamic-pressure
-reference: `(CD, CL)`, on every rank. The force of each side is SVMS's
-`wall_force`, the pressure and viscous traction integrated over its faces (each
-face once) and summed over the parts; drag and lift are its x and y components
-(the spanwise force of a 3D mesh is dropped).
+Collective. Drag and lift summed over the sides of the airfoil (`prob.sides`,
+SVMS `WallForce`s), normalized by [`force_reference`](@ref), per unit span in 3D:
+`(CD, CL)`, on every rank. The force of each side is SVMS's `wall_force`, the
+pressure and viscous traction integrated over its faces (each face once) and
+summed over the parts; drag and lift are its x and y components (the spanwise
+force of a 3D mesh is dropped).
 """
-function compute_airfoil_coefficients(uh, ph, sides, physicalp::PhysicalParameters)
-    q = force_reference(physicalp)
-    F = sum(values(sides)) do w
+function compute_airfoil_coefficients(uh, ph, prob::AdjFEProblem, case::Airfoil)
+    q = force_reference(prob, case)
+    F = sum(values(prob.sides)) do w
         pressure, viscous = wall_force(w, uh, ph)
         pressure .+ viscous
     end
@@ -40,8 +43,7 @@ minimum-thickness penalty of the airfoil of `am` (the design's points, see
 [`ThickPenalty`](@ref)). Returns `(fitness + penalty, [CD, CL])`.
 """
 function obj_fun(am::AirfoilModel, vbcase::Airfoil, uh, ph, thick_penalty::ThickPenalty, fun::Function)
-    physicalp = vbcase.simulationp.physicalp
-    CD, CL = compute_airfoil_coefficients(uh, ph, am.problem.sides, physicalp)
+    CD, CL = compute_airfoil_coefficients(uh, ph, am.problem, vbcase)
 
     thick_pen = thickness_penalty(am, thick_penalty)
     fitnessval = fun([CD, CL])

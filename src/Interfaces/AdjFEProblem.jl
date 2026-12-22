@@ -6,8 +6,9 @@
     AdjFEProblem(model, simcase; sides = side_tags(model))
 
 Build the [`AdjFEProblem`](@ref) of `model`: the adjoint test spaces, the
-volume measure, SVMS's stabilization coefficients and one SVMS `WallForce` per
-side of the airfoil, from the mesh tags. D, the order and ν come from `simcase`.
+volume measure, SVMS's stabilization coefficients, one SVMS `WallForce` per
+side of the airfoil, from the mesh tags, and the span of the airfoil. D, the order
+and ν come from `simcase`. Collective.
 
 The Dirichlet tags of the adjoint velocity space are, in this order,
 `airfoil`, `outlet`, `limits`, every component on each (SVMS's primal fixes
@@ -29,6 +30,7 @@ function ParametersAdj.AdjFEProblem(model, simcase::Airfoil; sides=side_tags(mod
     dΩ = Measure(Ω, degree)
     stab_coeff = SegregatedVMSSolver.Equations.compute_stab_coeff(simcase, Ω, D)
     walls = Dict(String(tag) => WallForce(model, String(tag), order, ν) for tag in sides)
+    span = wall_span(BoundaryTriangulation(model; tags="airfoil"), D)
 
-    return AdjFEProblem(model, V, Q, Ω, dΩ, order, degree, stab_coeff, walls)
+    return AdjFEProblem(model, V, Q, Ω, dΩ, order, degree, stab_coeff, walls, span)
 end

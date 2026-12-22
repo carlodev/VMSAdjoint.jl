@@ -31,6 +31,7 @@ using SegregatedVMSSolver.ParametersDef
 using SegregatedVMSSolver.Equations
 import SegregatedVMSSolver
 using SegregatedVMSSolver: WallForce, distribute_serial_model
+using SegregatedVMSSolver.ExportUtility: wall_span
 
 include("AdjFEProblem.jl")
 

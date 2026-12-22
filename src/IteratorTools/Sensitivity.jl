@@ -105,7 +105,8 @@ takes them), and a call evaluates `S` at the points once and returns `Wᵀ S`: o
 call instead of one per parameter (phase 6: about 1 s of each time step of the unsteady adjoint's window with 40
 parameters on the figure mesh, on one process), and the same integrals to round-off.
 
-`C∞ = ½ c u∞²` is the force-coefficient reference ([`force_reference`](@ref)).
+`C∞ = ½ c b u∞²`, with `b` the span (1 in 2D), is the force-coefficient reference ([`force_reference`](@ref)): the
+gradient is that of the coefficients per unit span.
 """
 struct ShapeSensitivity{T}
     sides::T            # per side moved by a parameter: (; n_Γ, quad, x, W, S)
@@ -199,7 +200,7 @@ The [`ShapeSensitivity`](@ref) of the design parameters `idxs` of `d` on the mes
 function shape_sensitivity(am::AirfoilModel, d, simcase::Airfoil; idxs=1:num_parameters(d))
     (; ν) = physical_params(simcase)
     return ShapeSensitivity(am.problem.sides, [normal_velocity(d, i, simcase) for i in idxs], ν,
-                            force_reference(simcase))
+                            force_reference(am.problem, simcase))
 end
 
 """
@@ -286,5 +287,5 @@ function mesh_motion_gradient(am::AirfoilModel, d::AirfoilDesign, simcase::Airfo
     dhs = mesh_displacements(am, [airfoil_points(perturbed_design(d, i, steps[i])) for i in idxs], simcase;
                              from=ap, χ=solver.mesh_stiffening)
     Vns = [(tag, w) -> deformation_normal_field(dh, w.n_Γ, steps[i]) for (dh, i) in zip(dhs, idxs)]
-    return global_sum(ShapeSensitivity(am.problem.sides, Vns, ν, force_reference(simcase))(uh, uhadj))
+    return global_sum(ShapeSensitivity(am.problem.sides, Vns, ν, force_reference(am.problem, simcase))(uh, uhadj))
 end

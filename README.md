@@ -218,8 +218,9 @@ integral over the airfoil, the boundary form of the shape derivative
   the adjoint at the same time step (`shape_sensitivity`, passed to
   `solve_inc_adj`, which returns the gradient): that keeps the covariance of
   the two fields, which the product of their averages would drop.
-- $C_\infty = \frac{1}{2} c\, u_\infty^2$ is the reference of the force
-  coefficients.
+- $C_\infty = \frac{1}{2} c\, b\, u_\infty^2$ is the reference of the force
+  coefficients, with $b$ the span of the mesh (1 in 2D): in 3D the coefficients and
+  the gradient are per unit span.
 - $V_i$ is the velocity of the airfoil surface when $w_i$ changes: how far,
   and in which direction, each surface point moves per unit change of $w_i$.
 

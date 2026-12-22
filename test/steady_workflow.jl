@@ -150,7 +150,7 @@ cd(mktempdir()) do
         δβ = VMSAdjoint.IteratorTools.normal_velocity(rbfd, i, airfoil_case)(tag, w)
         isnothing(δβ) && continue
         ∂ₙᵗ(u) = tangential_normal_derivative(u, w.n_Γ)
-        plain[i] += sum(∫(ν * (∂ₙᵗ(uh) ⋅ ∂ₙᵗ(uhadj)) * δβ)w.dΓ) / force_reference(airfoil_case)
+        plain[i] += sum(∫(ν * (∂ₙᵗ(uh) ⋅ ∂ₙᵗ(uhadj)) * δβ)w.dΓ) / force_reference(am.problem, airfoil_case)
     end
     @test grad ≈ plain rtol = 1e-12
 

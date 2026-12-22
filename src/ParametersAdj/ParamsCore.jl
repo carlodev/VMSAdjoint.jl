@@ -105,6 +105,9 @@ primal, on one mesh; built by `AdjFEProblem(model, simcase)`.
   once, no ghost faces) and normal `n_Γ` (from the body into the fluid) serve
   the force integral (SVMS's `wall_force`) and the gradient integrals. No code
   assumes a number of sides.
+- `span`: the extent of the airfoil along z on a 3D mesh, 1 in 2D (SVMS's
+  `wall_span`): the coefficients and the gradient are per unit span
+  (`force_reference`).
 
 Immutable: a new design is a new mesh, hence a new object. It holds no
 solution data: the solvers return their fields, and the callers pass them on.
@@ -120,6 +123,7 @@ struct AdjFEProblem{Tm,TV,TQ,TΩ,TdΩ,TS,TW}
     degree::Int
     stab_coeff::TS
     sides::TW
+    span::Float64
 end
 
 """
