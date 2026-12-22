@@ -13,7 +13,7 @@
 
 *Aerodynamic shape optimization of airfoils in Julia, with the adjoint of the Variational MultiScale (VMS) finite element method.*
 
-![Placeholder: an optimization with VMSAdjoint.jl](docs/src/assets/uhadj.png)
+![Magnitude of the adjoint velocity around an airfoil](docs/src/assets/uhadj.png)
 
 ## Introduction
 
