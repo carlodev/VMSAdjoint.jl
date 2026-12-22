@@ -19,11 +19,8 @@ import VMSAdjoint.IteratorTools as IT
 ap0 = AirfoilPoints(read_airfoil(joinpath(@__DIR__, "..", "examples", "n0012.csv"))...; closing_tol=0)
 cp4 = collect(LinRange(0.1, 0.9, 4))
 rbfd = RBFDesign(RBFGeometry(ControlPoints(cp4, cp4), RBFFunctionLocalSupport(RBF_CP4, 0.25)), ap0)
-meshinfo = AirfoilMesh(DomainInfo(dimension=2, AoA=2.5, C=8.0, L=8.0, elements=:tri),
-    DomainMeshDivisions(inlet=DomainDivision(12, 1.0), vertical=DomainDivision(20, 1.15),
-        shear=DomainDivision(12, 1.1), airfoil_top=DomainDivision(30, 1.0),
-        airfoil_bottom=DomainDivision(18, 1.0)),
-    BoundaryLayer(H_levels=0.35, N_levels=25, G=1.15))
+@isdefined(coarse_mesh) || include("coarse_mesh.jl")   # shared by the test files
+meshinfo = coarse_mesh()
 case = Airfoil(MeshParameters((1, 1), 2, meshinfo),
     SimulationParameters(TimeParameters(dt=0.05, tF=2.0, time_window=(1.0, 2.0)),
         PhysicalParameters(Re=1000, u_in=[1.0, 0.0]), SolverParameters(θ=1.0), ExportParameters()),

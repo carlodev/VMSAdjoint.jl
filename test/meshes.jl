@@ -32,13 +32,9 @@ using PartitionedArrays: getany
     @test AirfoilMesh(DomainInfo(dimension=2, hybrid=true, elements=:quad, bl_mesh=:structured)).domain.hybrid
 end
 
-# A coarse structured C-mesh of triangles: a few seconds to mesh
 ap0 = AirfoilPoints(read_airfoil(joinpath(@__DIR__, "..", "examples", "n0012.csv"))...; closing_tol=0)
-coarse = AirfoilMesh(DomainInfo(dimension=2, AoA=2.5, C=4.0, L=4.0, elements=:tri),
-    DomainMeshDivisions(inlet=DomainDivision(8, 1.0), vertical=DomainDivision(8, 1.2),
-        shear=DomainDivision(8, 1.2), airfoil_top=DomainDivision(20, 1.0),
-        airfoil_bottom=DomainDivision(12, 1.0), edge=DomainDivision(3, 1.0)),
-    BoundaryLayer(H_levels=0.2, N_levels=8, G=1.2))
+@isdefined(coarse_mesh) || include("coarse_mesh.jl")   # shared by the test files
+coarse = coarse_mesh()
 flow_case(meshinfo) = Airfoil(MeshParameters((1, 1), 2, meshinfo),
     SimulationParameters(TimeParameters(dt=0.05, tF=1.0), PhysicalParameters(Re=1000, u_in=[1.0, 0.0]),
         SolverParameters(θ=1.0), ExportParameters(printinitial=false, printmodel=false)),
