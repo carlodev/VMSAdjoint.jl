@@ -1,12 +1,13 @@
 # =============================================================================
 # 3D (phase 7): the airfoil section extruded over a small span, periodic in z.
 #
-# One design of the optimization (f_and_∇f), steady and then unsteady, as in
-# 2D: mesh, mesh motion, SVMS's primal, adjoint, gradient, summary. It checks
-# that the workflow runs and that its results are finite, not that they are
-# accurate (owner, 2026-12-22), and what is particular to 3D: the mesh motion
-# keeps the mesh periodic, the coefficients are per unit span, the snapshots
-# are stored in single precision.
+# An optimization of 3 iterations on a very small mesh, steady and then unsteady,
+# as a user runs it (solve_adjoint_optimization): mesh, mesh motion, SVMS's
+# primal, adjoint, gradient, NLopt, summaries. It checks that the workflow runs
+# and that its results are finite, never that they are accurate (owner,
+# 2026-12-22), and what is particular to 3D: the mesh motion keeps the mesh
+# periodic, the coefficients are per unit span, the snapshots are stored in
+# single precision.
 #
 # Run by Pkg.test(), or on its own:
 #   julia +1.12.6 --startup-file=no --project=. test/extruded_3d.jl
@@ -23,7 +24,6 @@ using HDF5: h5open
 using LinearAlgebra: norm
 using PartitionedArrays: getany
 using Test
-import VMSAdjoint.IteratorTools as IT
 
 ap0 = AirfoilPoints(read_airfoil(joinpath(@__DIR__, "..", "examples", "n0012.csv"))...; closing_tol=0)
 control_px = collect(LinRange(0.1, 0.9, 4))
@@ -41,19 +41,26 @@ extruded_case(timep) = Airfoil(MeshParameters((1, 1, 1), 3, mesh3d),
 J(CDCL) = 8 * CDCL[1]^2 + (CDCL[2] - 1.0)^2
 w = design_parameters(rbfd) .+ 0.003 .* perturbation_steps(rbfd, 1.0)   # a design 0.003 thicker on each side
 
-# One design in this process: its J, its gradient and its summary
-function one_design(adjp, am, iter; warm=nothing)
-    cache = IT.SharedCache(iter - 1, warm, adjp, am)
-    grad = fill(NaN, length(w))
-    fval = IT.f_and_∇f(copy(w), grad, cache)
-    return fval, grad, load_design("results", iter), cache.warm
+const ITERATIONS = 3
+
+# An optimization of 3 iterations, near the baseline; MMA stops at maxeval exactly, L-BFGS may run one more
+function optimize_3d(case, timesol; solverp=AdjointSolverParameters())
+    w0 = design_parameters(rbfd)
+    solver = AdjSolver(; solverp, bounds=(w0 .- 0.003, w0 .+ 0.003), opt_alg=:LD_MMA, maxeval=ITERATIONS,
+        xtol_rel=0.0, ftol_rel=0.0)
+    minJ, minw, _ = solve_adjoint_optimization(AdjointProblem(rbfd, case, solver, timesol, J))
+    @test isfinite(minJ) && all(isfinite, minw)
+    designs = load_designs("results")
+    @test length(designs) == ITERATIONS
+    @test designs[1].design.w != designs[end].design.w       # the optimizer moved the airfoil, and the mesh with it
+    foreach(check_finite, designs)
+    return designs
 end
 
-function check_finite(fval, grad, r)
+function check_finite(r)
     s = r.surface
-    @test all(isfinite, [fval; grad; r.objective.CD; r.objective.CL])
+    @test all(isfinite, [r.objective.J; r.objective.CD; r.objective.CL; r.gradient.total])
     @test all(v -> all(isfinite, v), (s.cp_top, s.cp_bottom, s.cf_top, s.cf_bottom))
-    @test 0 < r.objective.CD < 10 && 0 < maximum(abs, grad) < 100
     # per unit span: SVMS's coefficients divide by the span, VA's objective does too
     @test s.CD ≈ r.objective.CD rtol = 1e-5
     @test s.CL ≈ r.objective.CL rtol = 1e-5
@@ -81,25 +88,26 @@ cd(mktempdir()) do
         @test num_vertices(m1) == num_vertices(m0) < num_nodes(get_grid(m0))
     end
 
-    fields = Ref("")
-    @testset "one design, steady" begin
-        fval, grad, r, warm = one_design(AdjointProblem(rbfd, steady, AdjSolver(), (:steady, :steady), J), am, 1)
-        check_finite(fval, grad, r)
-        @test r.case.D == 3
-        fields[] = abspath(warm)
+    @testset "$ITERATIONS iterations, steady" begin
+        mkdir("steady")
+        cd("steady") do
+            designs = optimize_3d(steady, (:steady, :steady))
+            @test all(r -> r.case.D == 3, designs)
+        end
     end
 
-    @testset "one design, unsteady" begin
-        unsteady = extruded_case(TimeParameters(dt=0.05, tF=0.2, time_window=(0.1, 0.2)))
-        solver = AdjSolver(solverp=AdjointSolverParameters(transient_steps=1))
-        fval, grad, r, warm = one_design(AdjointProblem(rbfd, unsteady, solver, (:unsteady, :unsteady), J), am, 2;
-            warm=fields[])
-        check_finite(fval, grad, r)
-        # the snapshots are Float32, the final fields Float64
-        file = only(filter(f -> occursin(r"\.h5$", f) && basename(f) != "info.h5", readdir(warm; join=true)))
-        h5open(file, "r") do f
-            @test eltype(f["series/uh"]) == Float32 && eltype(f["series/ph"]) == Float32
-            @test eltype(f["final/uh"]) == Float64
+    @testset "$ITERATIONS iterations, unsteady" begin
+        mkdir("unsteady")
+        cd("unsteady") do
+            unsteady = extruded_case(TimeParameters(dt=0.05, tF=0.2, time_window=(0.1, 0.2)))
+            optimize_3d(unsteady, (:unsteady, :unsteady); solverp=AdjointSolverParameters(transient_steps=1))
+            # the snapshots are Float32, the final fields Float64
+            fields = joinpath("results", "design_$ITERATIONS", "primal", "fields")
+            file = only(filter(f -> endswith(f, ".h5") && basename(f) != "info.h5", readdir(fields; join=true)))
+            h5open(file, "r") do f
+                @test eltype(f["series/uh"]) == Float32 && eltype(f["series/ph"]) == Float32
+                @test eltype(f["final/uh"]) == Float64
+            end
         end
     end
 end

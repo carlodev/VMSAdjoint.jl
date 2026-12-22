@@ -273,7 +273,7 @@ using VMSAdjoint.IncompressibleSolvers: picard_stalled, picard_status
         include("steady_workflow.jl")
     end
 
-    # 3D: one design on an extruded mesh, steady and unsteady (phase 7)
+    # 3D: 3 iterations of the optimization on a very small extruded mesh, steady and unsteady (phase 7)
     @testset "extruded 3D airfoil" begin
         include("extruded_3d.jl")
     end
