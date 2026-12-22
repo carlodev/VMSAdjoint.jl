@@ -33,6 +33,10 @@
 #   airfoil of the mesh; the gradient uses the CST velocities C(x)·Bᵢ(x) on the
 #   n0012.csv mesh and ignores the fit error (< 1e-4), and so does the FD.
 #
+# In morphing/, the gradients are of 2026-12-22 and the FD points (fd_<design>.csv) of
+# 2026-12-18, before the adjoint and the Picard primal fixed the whole velocity on `limits`:
+# that moved the gradients by at most 0.5 % (relative L2), so the FD was not run again.
+#
 # Steady only; run by hand, not by Pkg.test(). DIR defaults to
 # test/reference/morphing.
 
@@ -118,7 +122,9 @@ function run_analytic(out)
         t = @elapsed begin
             ga = Dict(k => compute_gradient(am, d, case, uh, ψ[k]) for k in (:CD, :CL))
             gm = name === :bump ? Dict(k => fill(NaN, length(ga[k])) for k in (:CD, :CL)) :
-                 Dict(k => mesh_motion_gradient(am, d, case, solver, uh, ψ[k]) for k in (:CD, :CL))
+                 with_petsc(MORPHING_SOLVERP; stage="the mesh motion of $name") do   # the mesh motion needs a session
+                     Dict(k => mesh_motion_gradient(am, d, case, solver, uh, ψ[k]) for k in (:CD, :CL))
+                 end
         end
         dd = name === :bump ? rbfd : d
         rows = [(i, parameter_side(dd, i), parameter_x(dd, i), repr(ga[:CD][i]), repr(ga[:CL][i]),
@@ -144,12 +150,14 @@ function run_fd(name::Symbol, out)
         δ = FD_SIZE / max_velocity(ap0, d, i)
         CDCL = map((δ, -δ)) do t
             ap1 = moved_airfoil(ap0, d, i, t)
-            model1, _ = deform_airfoil_mesh(am, ap1, case)
-            am1 = AirfoilModel(ap1, model1, case)
-            p = solve_inc_primal(am1, case, :steady; solverp=MORPHING_SOLVERP,
-                                 uh0=get_free_dof_values(primal.uh), ph0=get_free_dof_values(primal.ph))
-            p.picard.status === :maxiter && @warn "FD primal of $name parameter $i did not converge"
-            last(obj_fun(am1, case, p.uh, p.ph, ThickPenalty(active=false), first))
+            with_petsc(MORPHING_SOLVERP; stage="the FD of $name, parameter $i") do   # its mesh motion and its primal
+                model1, _ = deform_airfoil_mesh(am, ap1, case)
+                am1 = AirfoilModel(ap1, model1, case)
+                p = solve_inc_primal(am1, case, :steady; solverp=MORPHING_SOLVERP,
+                                     uh0=get_free_dof_values(primal.uh), ph0=get_free_dof_values(primal.ph))
+                p.picard.status === :maxiter && @warn "FD primal of $name parameter $i did not converge"
+                last(obj_fun(am1, case, p.uh, p.ph, ThickPenalty(active=false), first))
+            end
         end
         dCD, dCL = (CDCL[1] - CDCL[2]) ./ 2δ
         @info "FD $name parameter $i (δ = $δ): dCD = $dCD, dCL = $dCL"
