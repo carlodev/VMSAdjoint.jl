@@ -219,7 +219,7 @@ end
 """
     AdjointSolverParameters(; petsc_options=default_adjoint_petsc_options(),
                               mesh_petsc_options=default_mesh_petsc_options(),
-                              transient_steps=10, picard=PicardParameters())
+                              transient_steps=10, picard=PicardParameters(), θ=nothing)
 
 VA's own solver settings: those of the adjoint, of the mesh motion, and of VA's
 steady verification primal.
@@ -240,24 +240,31 @@ with PETSc only, distributed over the MPI processes, as SVMS does (owner,
   parameter, not a physical constant: sweep it, together with the primal
   averaging window, before trusting an unsteady gradient.
 - `picard`: the [`PicardParameters`](@ref) of the steady primal.
+- `θ`: the parameter of the unsteady adjoint's θ-method, `0 < θ ≤ 1`; `nothing`,
+  the default, takes the primal's (SVMS's `SolverParameters.θ`). It may differ from
+  the primal's: the adjoint equations are discretized on their own. For example
+  θ = 1 (implicit Euler) for the adjoint of a primal with θ = 0.5. The steady
+  adjoint has no θ.
 
-The time-integration parameter θ and the interval of the unsteady adjoint's
-matrix updates are not here: the adjoint reads them from SVMS's `SolverParameters`
-(`θ`, `matrix_freq_update`), so they cannot drift from the primal's (owner,
-2026-12-20: the matrix updates are decided as in SVMS).
+What the two solves must share is not here but in the flow case: the physical
+parameters, the time step, the time interval and the averaging window. Nor is the
+interval of the unsteady adjoint's matrix updates: the adjoint reads it from SVMS's
+`SolverParameters.matrix_freq_update` (owner, 2026-12-20: decided as in SVMS).
 """
 Base.@kwdef struct AdjointSolverParameters
     petsc_options::String = default_adjoint_petsc_options()
     mesh_petsc_options::String = default_mesh_petsc_options()
     transient_steps::Int = 10
     picard::PicardParameters = PicardParameters()
-    function AdjointSolverParameters(petsc_options, mesh_petsc_options, transient_steps, picard)
+    θ::Union{Nothing,Float64} = nothing
+    function AdjointSolverParameters(petsc_options, mesh_petsc_options, transient_steps, picard, θ)
         transient_steps >= 0 || throw(ArgumentError("transient_steps must be non-negative, got $transient_steps"))
+        isnothing(θ) || 0 < θ <= 1 || throw(ArgumentError("θ must be in (0, 1], or nothing for the primal's, got $θ"))
         for (name, opts, prefix) in (("petsc_options", petsc_options, "-adj_"), ("mesh_petsc_options", mesh_petsc_options, "-mesh_"))
             bad = filter(o -> startswith(o, "-") && !startswith(o, prefix), split(opts))
             isempty(bad) || throw(ArgumentError("every option of $name starts with $prefix, not $(join(bad, ", "))"))
         end
-        new(petsc_options, mesh_petsc_options, transient_steps, picard)
+        new(petsc_options, mesh_petsc_options, transient_steps, picard, θ)
     end
 end
 
@@ -325,13 +332,52 @@ lu`) is reproducible (8 of 8 identical meshes on four processes) but scales wors
 default_mesh_petsc_options() = "-mesh_ksp_type cg -mesh_pc_type gamg -mesh_ksp_rtol 1e-12 -mesh_ksp_atol 0.0 " *
                                "-mesh_ksp_max_it 500 -mesh_ksp_converged_reason -mesh_ksp_error_if_not_converged"
 
+"The fields the adjoint can write to its `.vtu` files (`AdjointExportParameters.vtu_export`)."
+const ADJOINT_VTU_EXPORTS = ["uh", "ph", "uhadj", "phadj"]
+
+"""
+    AdjointExportParameters(; vtu_export=["uh", "ph", "uhadj", "phadj"], vtu_interval=nothing)
+
+The `.vtu` output of the adjoint. The primal's output is set by SVMS's
+`ExportParameters`, in the flow case.
+
+- `vtu_export`: the fields written: the primal velocity and pressure `"uh"`, `"ph"`,
+  the adjoint ones `"uhadj"`, `"phadj"`. The steady adjoint writes the primal it is
+  linearized about (the time average of an unsteady primal); the unsteady adjoint,
+  the primal snapshot at the physical time of the file. Empty: no `.vtu` file.
+- `vtu_interval`: the unsteady adjoint writes a file every `vtu_interval` time
+  steps, and always one at `tF`, where its march starts; 0: only that one.
+  `nothing`, the default, takes the primal's (`ExportParameters.vtu_interval`). The
+  steady adjoint writes its one file whatever the interval.
+
+The files are not set here: they are in the folder of the adjoint, `adjoint/` in
+the design's folder (see [`IncompressibleSolvers.solve_inc_adj`](@ref)).
+"""
+Base.@kwdef struct AdjointExportParameters
+    vtu_export::Vector{String} = copy(ADJOINT_VTU_EXPORTS)
+    vtu_interval::Union{Nothing,Int} = nothing
+    function AdjointExportParameters(vtu_export, vtu_interval)
+        bad = setdiff(vtu_export, ADJOINT_VTU_EXPORTS)
+        isempty(bad) || throw(ArgumentError("vtu_export: unknown fields $(join(bad, ", ")); the adjoint writes " *
+                                            join(ADJOINT_VTU_EXPORTS, ", ")))
+        isnothing(vtu_interval) || vtu_interval >= 0 ||
+            throw(ArgumentError("vtu_interval must be >= 0, or nothing for the primal's, got $vtu_interval"))
+        new(unique(vtu_export), vtu_interval)
+    end
+end
+
 """
     AdjSolver
 
 Options of the adjoint optimization loop: the design perturbation `δ`, the
 bounds, the thickness penalty, the regularization, the NLopt algorithm and the
 mesh motion. The solver settings are `solverp`, an
-[`AdjointSolverParameters`](@ref).
+[`AdjointSolverParameters`](@ref), and the adjoint's output `exportp`, an
+[`AdjointExportParameters`](@ref).
+
+What the primal and the adjoint must share (physical parameters, time step, time
+interval, averaging window) is in the flow case; what the adjoint may choose for
+itself is here.
 
 - `bounds`: the bounds of the design parameters, either keywords for
   AirfoilTools' `default_bounds` of the design, as a named tuple (e.g.
@@ -361,6 +407,7 @@ deformed mesh fails the quality check (`design_model`).
     opt_alg::Symbol = :LD_LBFGS
     mesh_stiffening::Float64 = 1.0
     solverp::AdjointSolverParameters = AdjointSolverParameters()
+    exportp::AdjointExportParameters = AdjointExportParameters()
     primal::Symbol = :svms
     xtol_rel::Float64 = 1e-4
     ftol_rel::Float64 = 1e-6

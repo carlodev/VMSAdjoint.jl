@@ -20,6 +20,7 @@ export ThickPenalty
 export Regularization
 export AdjSolver
 export AdjointSolverParameters
+export AdjointExportParameters
 export default_adjoint_petsc_options
 export default_mesh_petsc_options
 export PicardParameters

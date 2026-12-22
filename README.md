@@ -70,8 +70,8 @@ exportp = ExportParameters(vtu_interval=1, printinitial=true,printmodel=true,nam
 
 # SegregatedVMSSolver solves the primal: svms_petsc_options() are PETSc options of its
 # velocity and pressure solves that work on these meshes (its defaults do not converge).
-# θ and matrix_freq_update are the unsteady adjoint's too: it updates its matrix as the
-# primal does, every matrix_freq_update steps
+# matrix_freq_update is the unsteady adjoint's too: it updates its matrix as the primal
+# does, every matrix_freq_update steps. So is θ, unless AdjointSolverParameters sets another
 solverp = SolverParameters(θ=1.0, matrix_freq_update=4, petsc_options=svms_petsc_options())
 
 simparams = SimulationParameters(timep,physicalp,solverp,exportp)
@@ -89,10 +89,12 @@ end
 ```
 
 Now we define the adjoint solver, where there are many customizable options, see `AdjSolver` in `src/ParametersAdj/ParamsCore.jl`.
-VA's own solver settings (the PETSc options of the adjoint and of the mesh motion, the adjoint's start-up steps, the Picard loop of the steady primal) are an `AdjointSolverParameters`.
+VA's own solver settings (the PETSc options of the adjoint and of the mesh motion, the adjoint's start-up steps, its own `θ`, the Picard loop of the steady primal) are an `AdjointSolverParameters`.
 The primal of every design is SegregatedVMSSolver's (`AdjSolver(primal = :svms)`, the default), warm-started from the previous design's fields; `primal = :picard` is VA's own steady primal, kept to verify gradients.
+The adjoint's `.vtu` output is an `AdjointExportParameters`: the fields (`uh`, `ph`, `uhadj`, `phadj`) and the interval. The files go to `adjoint/` in the design's folder. Without them, the adjoint takes θ and the `.vtu` interval from the primal. The physical parameters, the time step and the time window are always the flow case's, shared by both.
 ```julia
-adj_solver = AdjSolver(δ=0.0001, solverp=AdjointSolverParameters())
+adj_solver = AdjSolver(δ=0.0001, solverp=AdjointSolverParameters(θ=1.0),
+    exportp=AdjointExportParameters(vtu_export=["uh", "ph", "uhadj", "phadj"], vtu_interval=10))
 
 ```
 

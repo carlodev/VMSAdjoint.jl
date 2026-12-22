@@ -124,9 +124,22 @@ using VMSAdjoint.IncompressibleSolvers: picard_stalled, picard_status
         @test_throws ArgumentError AdjointSolverParameters(petsc_options="-ksp_type cg")         # VA's prefix only
         @test_throws ArgumentError AdjointSolverParameters(mesh_petsc_options="-adj_ksp_type cg")
         @test_throws ArgumentError AdjointSolverParameters(transient_steps=-1)
+        @test isnothing(sp.θ)                    # the primal's
+        @test AdjointSolverParameters(θ=1).θ === 1.0
+        @test_throws ArgumentError AdjointSolverParameters(θ=0.0)
+        @test_throws ArgumentError AdjointSolverParameters(θ=1.5)
         @test sp.picard.maxiter == 200 && sp.picard.tol == 1e-6
         @test_throws ArgumentError PicardParameters(maxiter=0)
         @test_throws ArgumentError PicardParameters(stall_ratio=1.0)
+    end
+
+    @testset "adjoint export settings" begin
+        e = AdjSolver().exportp
+        @test e.vtu_export == ["uh", "ph", "uhadj", "phadj"]
+        @test isnothing(e.vtu_interval)          # the primal's
+        @test isempty(AdjointExportParameters(vtu_export=String[]).vtu_export)
+        @test_throws ArgumentError AdjointExportParameters(vtu_export=["uh", "uh_avg"])
+        @test_throws ArgumentError AdjointExportParameters(vtu_interval=-1)
     end
 
     @testset "Picard stopping rule" begin

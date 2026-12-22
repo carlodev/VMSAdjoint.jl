@@ -31,8 +31,8 @@
 #     /baseline_airfoil/xu yu xl yl   the airfoil of the baseline mesh (attribute name)
 #     /airfoil/xu yu xl yl            the design's airfoil (attribute name)
 #   <dir>/primal/                     SVMS's output, its field files in primal/fields
-#   <dir>/model.vtu                   the design's mesh, for viewing
-#   <dir>/adjoint...                  the adjoint's .vtu, written by the adjoint job
+#   <dir>/model/                      the design's mesh, for viewing
+#   <dir>/adjoint/                    the adjoint's .vtu, written by the adjoint job
 #   <dir>/summary.jld2                the design's summary, by the adjoint job (DesignSummary.jl)
 #
 # Both jobs are collective; MAIN reads and writes design.h5 and hashes the
@@ -240,13 +240,13 @@ function primal_job(adjp::AdjointProblem, w::AbstractVector{<:Real}, baseline_me
     on_main() do
         isfile(baseline_mesh) || throw(ArgumentError("no such mesh file: $baseline_mesh"))
         isempty(warm_start) || isdir(warm_start) || throw(ArgumentError("no such folder of field files: $warm_start"))
-        mkpath(dir)
+        mkpath(joinpath(dir, "model"))
         rm(design_file; force=true)   # until this job ends, the folder holds no complete primal
     end
     label = "design $iter (primal job)"
     return with_petsc(solver.solverp; stage=label) do
         am, _, mesh_fingerprint = job_design_model(adjp, w, iter, baseline_mesh, baseline_airfoil)
-        writevtk(am.problem.model, joinpath(dir, "model"))
+        writevtk(am.problem.model, joinpath(dir, "model", "model"))
         check_petsc_objects("the mesh of $label")
         primal = solve_svms_primal(am, vbcase, timesol[1]; dir=joinpath(dir, "primal"), warm_start)
         check_petsc_objects("the primal of $label")

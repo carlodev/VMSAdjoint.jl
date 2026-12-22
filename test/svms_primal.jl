@@ -7,7 +7,9 @@
 #   object outlives the run;
 # - an unsteady run warm-started from it: the snapshot history the unsteady
 #   adjoint reads from SVMS's files (PrimalHistory), from the warm start to tF,
-#   and SVMS's time average is the average of that history.
+#   and SVMS's time average is the average of that history;
+# - the unsteady adjoint on that history: its own θ, the fields and interval of
+#   its .vtu files, and their place in its folder.
 #
 # Run by Pkg.test(), or on its own:
 #   julia +1.12.6 --startup-file=no --project=. test/svms_primal.jl
@@ -89,5 +91,32 @@ cd(mktempdir()) do
         @test own(run.uh) ≈ avg rtol = 1e-10
         # VA's Picard primal is steady only: solve_primal, which the optimization and FD call, says so
         @test_throws ArgumentError solve_primal(am, unsteady, :unsteady; primal=:picard, dir=pwd())
+
+        @testset "the adjoint's own θ and export" begin
+            adjoint(θ, dir; kw...) = own(solve_inc_adj(am, unsteady, [-1.0, 0.0], dir, :unsteady, run.uh, run.ph; history=h,
+                solverp=AdjointSolverParameters(; θ, transient_steps=1), exportp=AdjointExportParameters(; kw...)).ϕu)
+            vtu_times(dir) = sort([m.captures[1] for m in match.(r"^adjoint_([\d.]+)\.p?vtu$", readdir(joinpath(dir, "vtu"))) if m !== nothing])
+            header(file) = String(read(file))
+            vtu_text(dir) = join(header(joinpath(root, f)) for (root, _, files) in walkdir(dir) for f in files if endswith(f, "vtu"))
+
+            ψ = adjoint(nothing, "adj_all"; vtu_interval=3)
+            @test vtu_times("adj_all") == ["0.0", "0.15", "0.3"]        # tF, then every 3 steps
+            @test all(f -> occursin("Name=\"$f\"", vtu_text("adj_all")), ["uh", "ph", "uhadj", "phadj"])
+            # the .pvd lists the files relative to itself: the folder can be moved
+            pvd = read(joinpath("adj_all", "adjoint.pvd"), String)
+            files = [m.captures[1] for m in eachmatch(r"file=\"([^\"]+)\"", pvd)]
+            @test length(files) == 3 && all(f -> !isabspath(f) && isfile(joinpath("adj_all", f)), files)
+
+            # the primal's θ is 1: the same adjoint, whatever is written
+            @test adjoint(1.0, "adj_none"; vtu_export=String[]) == ψ
+            @test !isdir("adj_none")
+
+            # another θ is another adjoint; the interval is the primal's (0: only tF)
+            ψ_cn = adjoint(0.5, "adj_only"; vtu_export=["uhadj"])
+            @test all(isfinite, ψ_cn) && ψ_cn != ψ
+            @test vtu_times("adj_only") == ["0.3"]
+            text = vtu_text("adj_only")
+            @test occursin("Name=\"uhadj\"", text) && !occursin("Name=\"uh\"", text) && !occursin("Name=\"phadj\"", text)
+        end
     end
 end

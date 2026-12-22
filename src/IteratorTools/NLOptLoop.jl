@@ -74,9 +74,10 @@ end
 One design of the optimization, in a PETSc session of its own (`with_petsc`):
 the mesh of the design (the baseline mesh deformed to it), the primal
 (`AdjSolver.primal`), the objective, the adjoint and the gradient, written to
-`grad`. SVMS's output goes to `results/design_<iter>/`, with the design's summary
-(`summary.jld2`, [`load_design`](@ref)), and one row to `results/history.csv`,
-both written by MAIN. After each stage, `check_petsc_objects` warns about PETSc
+`grad`. The design's folder, `results/design_<iter>/`, holds its mesh (`model/`),
+SVMS's output (`primal/`), the adjoint's (`adjoint/`) and the design's summary
+(`summary.jld2`, [`load_design`](@ref)). One row goes to `results/history.csv`.
+MAIN writes the summary and the row. After each stage, `check_petsc_objects` warns about PETSc
 objects left alive.
 
 Collective. The design parameters are MAIN's (broadcast first, a guard against
@@ -92,13 +93,13 @@ function f_and_∇f(w::Vector{Float64}, grad::Vector{Float64}, cache::SharedCach
     w = w_main
     @info_main "Iteration $iter started\nDesign parameters = $w"
     design_dir = joinpath("results", "design_$iter")
-    on_main(() -> mkpath(design_dir))
+    on_main(() -> mkpath(joinpath(design_dir, "model")))
 
     fval, adj_sol, baseline, warm, d, Ju, Jt = with_petsc(solver.solverp; stage="design $iter") do
         # the design of the weights w, on the baseline mesh deformed to it
         d = design_at(adjp, w, iter)
         am, baseline = design_model(d, cache.baseline, vbcase, solver; name="design_$iter")
-        writevtk(am.problem.model, joinpath(design_dir, "model"))
+        writevtk(am.problem.model, joinpath(design_dir, "model", "model"))
         # a remeshed design has another mesh: the previous fields cannot warm-start it
         warm_start = baseline === cache.baseline ? cache.warm : nothing
         check_petsc_objects("the mesh of design $iter")
@@ -169,7 +170,7 @@ function evaluate_design(am::AirfoilModel, d::AirfoilDesign, adjp::AdjointProble
     # history, which keeps the primal-adjoint covariance.
     unsteady = timesol[2] === :unsteady
     adjoint = solve_inc_adj(am, vbcase, adj_bc, joinpath(dir, "adjoint"), timesol[2], uh, ph;
-        solverp=solver.solverp, history=primal.history,
+        solverp=solver.solverp, exportp=solver.exportp, history=primal.history,
         sensitivity=unsteady ? shape_sensitivity(am, d, vbcase) : nothing)
     check_petsc_objects("the adjoint of $label")
 

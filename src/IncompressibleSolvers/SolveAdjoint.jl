@@ -3,19 +3,23 @@
 #############################################################################
 
 """
-    solve_inc_adj(am, simcase, d_bc, [filename,] timed::Symbol, uh, ph;
-                  solverp=AdjointSolverParameters(), history=nothing, sensitivity=nothing)
+    solve_inc_adj(am, simcase, d_bc, [dir,] timed::Symbol, uh, ph;
+                  solverp=AdjointSolverParameters(), exportp=AdjointExportParameters(),
+                  history=nothing, sensitivity=nothing)
 
 Solve the adjoint problem, `timed ∈ (:steady, :unsteady)`, on the mesh of `am`
 (its [`AdjFEProblem`](@ref)), with airfoil Dirichlet value `d_bc = -dJ/d[CD,CL]`
 and primal solution `(uh, ph)`. Collective.
-When `filename` is omitted it defaults to `"inc-adj-<timed>"`.
+The output goes to the folder `dir`, `"inc-adj-<timed>"` when omitted: the `.vtu`
+files in `dir/vtu` (steady: `adjoint.pvtu`; unsteady: `adjoint_<t>.pvtu`, listed
+in `dir/adjoint.pvd`).
 The linear systems are solved by PETSc ([`CoupledPETScSolver`](@ref)), in the PETSc
 session already open (the design's) or in one of its own, with the options of
 `solverp` ([`AdjointSolverParameters`](@ref)), which for `:unsteady` also sets the
 start-up steps `transient_steps` discarded from the averaging (see
-[`solve_inc_adj_unsteady`](@ref)). The unsteady chunk length and θ are the primal's,
-from SVMS's `SolverParameters`.
+[`solve_inc_adj_unsteady`](@ref)) and θ (by default the primal's). The unsteady
+chunk length is the primal's, from SVMS's `SolverParameters`. `exportp`
+([`AdjointExportParameters`](@ref)) sets the fields and interval of the `.vtu` files.
 
 Returns a named tuple whose first two entries are the adjoint velocity and
 pressure, so `ϕu, ϕp = solve_inc_adj(...)` works for both:
@@ -31,28 +35,46 @@ of the primal and adjoint velocities at one time step, this rank's part of the
 gradient integrals. The steady solver ignores both: its gradient comes from `ϕu`
 (`compute_gradient`).
 """
-function solve_inc_adj(am::AirfoilModel, simcase::Airfoil, d_bc::Vector{Float64}, timed::Symbol, uh, ph;
-                       solverp::AdjointSolverParameters=AdjointSolverParameters(), history=nothing, sensitivity=nothing)
-    solve_inc_adj(am, simcase, d_bc, "inc-adj-$timed", timed, uh, ph; solverp, history, sensitivity)
+function solve_inc_adj(am::AirfoilModel, simcase::Airfoil, d_bc::Vector{Float64}, timed::Symbol, uh, ph; kwargs...)
+    solve_inc_adj(am, simcase, d_bc, "inc-adj-$timed", timed, uh, ph; kwargs...)
 end
 
-function solve_inc_adj(am::AirfoilModel, simcase::Airfoil, d_bc::Vector{Float64}, filename::String, timed::Symbol, uh, ph;
-                       solverp::AdjointSolverParameters=AdjointSolverParameters(), history=nothing, sensitivity=nothing)
+function solve_inc_adj(am::AirfoilModel, simcase::Airfoil, d_bc::Vector{Float64}, dir::String, timed::Symbol, uh, ph;
+                       solverp::AdjointSolverParameters=AdjointSolverParameters(),
+                       exportp::AdjointExportParameters=AdjointExportParameters(), history=nothing, sensitivity=nothing)
     timed in (:steady, :unsteady) || throw(ArgumentError("timed must be :steady or :unsteady, got :$timed"))
     timed === :unsteady && isnothing(history) && throw(ArgumentError(
         "the unsteady adjoint needs the primal history: pass `history`, as returned " *
         "by solve_svms_primal(am, simcase, :unsteady; dir)"))
     return in_petsc_session(solverp; stage="the $timed adjoint") do
-        timed === :steady ? solve_inc_adj_steady(am.problem, simcase, d_bc, filename, uh, ph) :
-        solve_inc_adj_unsteady(am.problem, simcase, d_bc, filename, uh, ph, history, solverp, sensitivity)
+        timed === :steady ? solve_inc_adj_steady(am.problem, simcase, d_bc, dir, uh, ph, exportp) :
+        solve_inc_adj_unsteady(am.problem, simcase, d_bc, dir, uh, ph, history, solverp, exportp, sensitivity)
     end
+end
+
+"""
+    adjoint_vtu_fields(exportp, primal, uhadj, phadj) -> Vector{Pair{String,Any}}
+
+The fields of one `.vtu` file of the adjoint, named and chosen by
+`exportp.vtu_export`. `primal()` returns `(uh, ph)`: it is called only when one of
+them is written, because the unsteady adjoint reads them from SVMS's files.
+Collective.
+"""
+function adjoint_vtu_fields(exportp::AdjointExportParameters, primal::Function, uhadj, phadj)
+    names = exportp.vtu_export
+    fields = Dict{String,Any}("uhadj" => uhadj, "phadj" => phadj)
+    if "uh" in names || "ph" in names
+        fields["uh"], fields["ph"] = primal()
+    end
+    return Pair{String,Any}[name => fields[name] for name in names]
 end
 
 #############################################################################
 # Steady solver
 #############################################################################
 
-function solve_inc_adj_steady(prob::AdjFEProblem, simcase::Airfoil, d_boundary::Vector{Float64}, filename, uh, ph)
+function solve_inc_adj_steady(prob::AdjFEProblem, simcase::Airfoil, d_boundary::Vector{Float64}, dir, uh, ph,
+                              exportp::AdjointExportParameters)
     (; order, Ω) = prob
     D = space_dim(simcase)
 
@@ -74,13 +96,11 @@ function solve_inc_adj_steady(prob::AdjFEProblem, simcase::Airfoil, d_boundary::
     ϕu, ϕp = Gridap.solve(LinearFESolver(solver), op_adj)
     release!(solver)
 
-    res_path = "Results_adj"
-    # `filename` may carry a directory; the folder on MAIN, then every rank writes its .vtu
-    on_main(() -> mkpath(isnothing(filename) ? res_path : joinpath(res_path, dirname(filename))))
-
-    if !isnothing(filename)
-        writevtk(Ω, joinpath(res_path, filename); nsubcells=order,
-            cellfields=["phi-u" => ϕu, "phi-p" => ϕp, "uh" => uh, "ph" => ph])
+    if !isempty(exportp.vtu_export)
+        vtu_dir = joinpath(dir, "vtu")
+        # the folder on MAIN, then every rank writes its .vtu
+        on_main(() -> mkpath(vtu_dir))
+        writevtk(Ω, joinpath(vtu_dir, "adjoint"); nsubcells=order, cellfields=adjoint_vtu_fields(exportp, () -> (uh, ph), ϕu, ϕp))
     end
 
     return (; ϕu, ϕp)
@@ -91,7 +111,7 @@ end
 #############################################################################
 
 """
-    solve_inc_adj_unsteady(prob, simcase, d_boundary, filename, uh, ph, history, solverp, sensitivity)
+    solve_inc_adj_unsteady(prob, simcase, d_boundary, dir, uh, ph, history, solverp, exportp, sensitivity)
 
 Unsteady adjoint solve. The adjoint marches BACKWARD in physical time, so its
 start-up transient sits at the *end* of the physical record, in
@@ -110,10 +130,11 @@ windowed rather than converged.
 
 The operator is linearized, chunk by chunk, about the primal snapshot at the
 chunk's midpoint, read from `history` ([`PrimalHistory`](@ref)); `uh`, the primal
-mean, is not modified. It is rebuilt every `matrix_freq_update` steps and θ is the
-primal's: both from SVMS's `SolverParameters`, as SVMS's own time loop updates its
-matrices (owner, 2026-12-20). Every chunk copies its matrix into the same PETSc matrix
-([`CoupledPETScSolver`](@ref)), so PETSc keeps its symbolic setup for the whole march.
+mean, is not modified. It is rebuilt every `matrix_freq_update` steps, from SVMS's
+`SolverParameters`, as SVMS's own time loop updates its matrices (owner, 2026-12-20).
+θ is `solverp.θ`, or the primal's when that is `nothing`. Every chunk copies its
+matrix into the same PETSc matrix ([`CoupledPETScSolver`](@ref)), so PETSc keeps its
+symbolic setup for the whole march.
 
 Nothing of the march is kept in memory: the adjoint fields are averaged as they
 come (a running sum of their own free values), and at each step of the window
@@ -123,17 +144,20 @@ keeps the primal–adjoint covariance that a product of time averages drops
 (Srinath & Mittal, JCP 2010). One reduction over the ranks at the end gives the
 `gradient`, the average over the window's steps.
 """
-function solve_inc_adj_unsteady(prob::AdjFEProblem, simcase::Airfoil, d_boundary::Vector{Float64}, filename, uh, ph,
-                                history, solverp::AdjointSolverParameters, sensitivity=nothing)
+function solve_inc_adj_unsteady(prob::AdjFEProblem, simcase::Airfoil, d_boundary::Vector{Float64}, dir, uh, ph,
+                                history, solverp::AdjointSolverParameters, exportp::AdjointExportParameters,
+                                sensitivity=nothing)
     adj_transient_steps = solverp.transient_steps
     D = space_dim(simcase)
     (; order, Ω) = prob
     (; t0, tF, dt, time_window) = time_params(simcase)
-    (; θ, matrix_freq_update) = solver_params(simcase)
-    (; vtu_interval) = export_params(simcase) # a .vtu every vtu_interval steps; 0: only the initial one
+    (; matrix_freq_update) = solver_params(simcase)
+    θ = something(solverp.θ, solver_params(simcase).θ)
+    # a .vtu every vtu_interval steps; 0: only the initial one
+    vtu_interval = something(exportp.vtu_interval, export_params(simcase).vtu_interval)
 
     V_adj, Q_adj = prob.V, prob.Q
-    @info_main "Solving Unsteady Adjoint, airfoil boundary condition: $d_boundary"
+    @info_main "Solving Unsteady Adjoint, airfoil boundary condition: $d_boundary, θ = $θ"
 
     u0 = ConstantInTime(boundary_vector(d_boundary, D))
     u_walls = ConstantInTime(VectorValue(zeros(D)...))
@@ -150,10 +174,6 @@ function solve_inc_adj_unsteady(prob::AdjFEProblem, simcase::Airfoil, d_boundary
     ph0_adj = interpolate(p0(t0), P_adj(t0))
 
     xh0_adj = interpolate([uh0_adj, ph0_adj], X_adj(t0))
-
-    res_path = "Results_unsteady_adj"
-    # `filename` may carry a directory; the folder on MAIN, then every rank writes its .vtu
-    on_main(() -> mkpath(joinpath(res_path, dirname(filename))))
 
     time_vec = collect(t0:dt:tF)
     t_length = length(time_vec)
@@ -239,26 +259,33 @@ function solve_inc_adj_unsteady(prob::AdjFEProblem, simcase::Airfoil, d_boundary
 
     refresh! = (steps_done, _state) -> set_linearization!(steps_done)
 
+    write_vtu = !isempty(exportp.vtu_export)
+    vtu_dir = joinpath(dir, "vtu")
+    # the folder on MAIN, then every rank writes its .vtu
+    write_vtu && on_main(() -> mkpath(vtu_dir))
+    # the adjoint of pseudo-step idx, with the primal at the same physical time
+    vtu(idx, t, ϕu, ϕp) = createvtk(Ω, joinpath(vtu_dir, "adjoint_$t"); nsubcells=order,
+        cellfields=adjoint_vtu_fields(exportp, () -> history[t_length-idx], ϕu, ϕp))
+
     accumulate!(0, uh0_adj, ph0_adj)
-    createpvd(va_parts(), filename) do pvd
-        pvd[time_vec[end]] = createvtk(Ω, joinpath(res_path, "$(filename)_$tF");
-            nsubcells=order, cellfields=["uh-adj" => uh0_adj, "ph-adj" => ph0_adj])
+    march = function (pvd)
+        write_vtu && (pvd[time_vec[end]] = vtu(0, tF, uh0_adj, ph0_adj))
 
         on_step! = function (idx, _t, xhtn)
             ϕu, ϕp = xhtn
             accumulate!(idx, ϕu, ϕp)
 
-            if vtu_interval > 0 && mod(idx, vtu_interval) == 0
+            if write_vtu && vtu_interval > 0 && mod(idx, vtu_interval) == 0
                 # adjoint pseudo-step idx maps to physical time time_vec[t_length - idx]
                 t_adj = time_vec[max(1, t_length - idx)]
-                pvd[t_adj] = createvtk(Ω, joinpath(res_path, "$(filename)_$t_adj");
-                    nsubcells=order, cellfields=["uh-adj" => ϕu, "ph-adj" => ϕp])
+                pvd[t_adj] = vtu(idx, t_adj, ϕu, ϕp)
             end
         end
 
         march_frozen_theta(make_operator, lsolver, X_adj, xh0_adj, t0, tF, dt, θ, matrix_freq_update;
             on_step! = on_step!, refresh! = refresh!, label = "Adjoint")
     end
+    write_vtu ? createpvd(march, va_parts(), joinpath(dir, "adjoint")) : march(nothing)
     @info_main "Adjoint: one PETSc matrix for the march, $(lsolver.setups) numerical setups " *
                "(one per $matrix_freq_update steps, SolverParameters.matrix_freq_update)"
     release!(lsolver)
