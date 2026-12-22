@@ -170,8 +170,7 @@ am = AirfoilModel(rbfd, "MeshFiles/my_mesh.msh", airfoil_case)
 - **Meshes**: structured C-meshes or hybrid boundary-layer meshes, meshed once and deformed with the design.
 - **Parallel**: every model is split over the MPI processes; all linear systems are solved with PETSc.
 - **Output**: per design, the mesh, the flow and adjoint fields, the surface Cp and Cf, and a summary that loads back in the REPL.
-
-Only 2D airfoils are supported for now.
+- **3D**: the airfoil section extruded over a span, periodic in z; the design stays the 2D section, and the coefficients and the gradient are per unit span. The tests check that the 3D workflow runs and gives finite results, not its accuracy.
 
 ## Examples
 

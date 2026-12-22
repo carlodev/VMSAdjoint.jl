@@ -374,17 +374,17 @@ other airfoils on this mesh (the velocity of a design parameter at another desig
 AirfoilGmsh: a mesh with only `airfoil` throws, since sides never come from
 coordinates.
 
+On an extruded 3D mesh the airfoil moves in its plane, the same at every z, and so
+does the volume: d_z = 0. The nodes at z = 0 and z = Hz of a mesh periodic in z
+share their degrees of freedom, so both copies move together and the deformed mesh
+is still periodic.
+
 The mesh-motion operator is cached on `am0` after the first call: every
 displacement of this mesh shares one assembly.
 """
 function mesh_displacements(am0::AirfoilModel, aps::AbstractVector{<:AirfoilPoints}, simcase::Airfoil;
     from::AirfoilPoints=am0.airfoil, χ::Float64=1.0)
     D = space_dim(simcase)
-    D == 2 || throw(ArgumentError(
-        "the mesh motion is 2D only until phase 7: on a 3D extruded mesh, the periodic copies of a node " *
-        "must move together. The surface displacement (side_displacement) and the quality check are " *
-        "dimension-generic."))
-
     cache = mesh_motion_cache!(am0, D, χ)
     AoA = angle_of_attack(simcase)
     datas = [Dict(tag => side_displacement(from, ap1, tag, AoA, D) for tag in cache.moving_tags) for ap1 in aps]

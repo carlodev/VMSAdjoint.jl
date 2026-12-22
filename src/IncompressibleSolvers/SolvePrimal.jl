@@ -216,7 +216,7 @@ function solve_inc_primal_steady(prob::AdjFEProblem, simcase::Airfoil, filename,
 
     V, Q = create_primal_spaces(prob.model, simcase)
 
-    u0 = VectorValue(u_in...)
+    u0 = boundary_vector(u_in, D)
     u_walls = VectorValue(zeros(D)...)
 
     U = TrialFESpace(V, [u0, u0, u_walls])

@@ -273,6 +273,11 @@ using VMSAdjoint.IncompressibleSolvers: picard_stalled, picard_status
         include("steady_workflow.jl")
     end
 
+    # 3D: one design on an extruded mesh, steady and unsteady (phase 7)
+    @testset "extruded 3D airfoil" begin
+        include("extruded_3d.jl")
+    end
+
     # On several MPI processes (phase 5): one and two processes against each other, with
     # VMSADJOINT_MPI_TESTS=1 (it launches mpiexec; test/mpi/mpi_checks.jl says what it checks)
     if get(ENV, "VMSADJOINT_MPI_TESTS", "0") == "1"

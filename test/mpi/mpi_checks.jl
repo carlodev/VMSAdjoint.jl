@@ -3,7 +3,7 @@
 # "Verification" 2, 3 and 5, and the unsteady adjoint, on the coarse case of
 # the tests. Run it on one process, then on several, with the same --out:
 #
-#   julia +1.12.6 --startup-file=no --project=. test/mpi/run_mpi_checks.jl [--np=2] [--out=DIR]
+#   julia +1.12.6 --startup-file=no --project=. test/mpi/run_mpi_checks.jl [--np=2] [--out=DIR] [--dim=3]
 #
 # which launches, with MPI.jl's mpiexec,
 #
@@ -14,6 +14,9 @@
 # compares itself with DIR/results_n1.h5. The first run meshes the baseline
 # once, into DIR/baseline.msh, and every run reuses it: Gmsh's meshes are not
 # deterministic.
+#
+# --dim=3 (phase 7): the same checks on the extruded mesh of the tests, periodic in z,
+# in the folder DIR/3D.
 #
 # What a run computes, on the baseline mesh:
 # - the mesh motion to a design (Verification 3): the coordinates of every
@@ -41,16 +44,17 @@ import VMSAdjoint.IteratorTools as IT
 cli_option(name, default) = (a = filter(startswith("--$name="), ARGS); isempty(a) ? default : split(last(a), "="; limit=2)[2])
 
 const NP = num_ranks()
-const OUT = bcast_main(abspath(cli_option("out", joinpath(pwd(), "mpi_checks"))))
+const DIM = parse(Int, cli_option("dim", "2"))
+const OUT = bcast_main(joinpath(abspath(cli_option("out", joinpath(pwd(), "mpi_checks"))), DIM == 2 ? "" : "$(DIM)D"))
 
 ap0 = AirfoilPoints(read_airfoil(joinpath(@__DIR__, "..", "..", "examples", "n0012.csv"))...; closing_tol=0)
 control_px = collect(LinRange(0.1, 0.9, 4))
 rbfd = RBFDesign(RBFGeometry(ControlPoints(control_px, control_px), RBFFunctionLocalSupport(RBF_CP4, 0.25)), ap0)
 include(joinpath("..", "coarse_mesh.jl"))
-meshinfo = coarse_mesh()
+meshinfo = coarse_mesh(DIM)
 
-coarse_case(timep) = Airfoil(MeshParameters((1, 1), 2, meshinfo),
-    SimulationParameters(timep, PhysicalParameters(Re=1000, u_in=[1.0, 0.0]),
+coarse_case(timep) = Airfoil(MeshParameters(ntuple(_ -> 1, DIM), DIM, meshinfo),
+    SimulationParameters(timep, PhysicalParameters(Re=1000, u_in=[1.0; zeros(DIM - 1)]),
         SolverParameters(θ=1.0, matrix_freq_update=4, petsc_options=svms_petsc_options()),
         ExportParameters(printinitial=false, printmodel=false, vtu_interval=0, name_tags=["airfoil"],
             fieldexport=[["uh", "ph"]])),
@@ -60,7 +64,7 @@ J(CDCL) = 8 * CDCL[1]^2 + (CDCL[2] - 1.0)^2
 w = design_parameters(rbfd) .+ 0.003 .* perturbation_steps(rbfd, 1.0)   # a design 0.003 thicker on each side
 relerr(a, b) = maximum(abs, a .- b) / maximum(abs, b)
 
-"Collective. The coordinates of the nodes of every cell of the distributed `model`, cell by cell in the order of the global cell ids (2 × 3·cells, on MAIN; `nothing` elsewhere)."
+"Collective. The coordinates of the nodes of every cell of the distributed `model`, cell by cell in the order of the global cell ids (D × nodes of all cells, on MAIN; `nothing` elsewhere)."
 function cell_coordinates(model)
     own = getany(map(local_views(model), partition(get_cell_gids(model))) do m, ids
         X = Gridap.Geometry.get_cell_coordinates(Gridap.Geometry.get_grid(m))
@@ -70,7 +74,7 @@ function cell_coordinates(model)
     i_am_main_rank() || return nothing
     gids, coords = reduce(vcat, first.(gathered)), reduce(vcat, last.(gathered))
     x = reduce(vcat, coords[sortperm(gids)])
-    return [x[k][i] for i in 1:2, k in eachindex(x)]
+    return [x[k][i] for i in 1:DIM, k in eachindex(x)]
 end
 
 function run_checks()

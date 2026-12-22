@@ -54,7 +54,9 @@ the stabilization are those of `simcase`.
   (`InitialParameters(fields = warm_start)`). Empty: the run starts from the free
   stream `u_in` everywhere but the walls, as VA's own primal did.
 - `snapshots`: a snapshot of the fields at every time step from `t0` to `tF`, for
-  the unsteady adjoint.
+  the unsteady adjoint. In 3D they are stored in single precision (`Float32`), half
+  the size (owner, 2026-12-22); in 2D, as the case's `snapshot_eltype` says. The
+  final fields and the averages are always `Float64`.
 
 The surface export (HDF5, every time step, in `dir/surface`) always includes what
 the per-design summary reads (`surface_coefficients`): `ph`, `friction` and
@@ -71,6 +73,7 @@ function svms_case(simcase::Airfoil, dmodel; dir::AbstractString, warm_start::Ab
         log_dir=joinpath(dir, "Log"), save_sim_dir=joinpath(dir, "vtu"), surface_dir=joinpath(dir, "surface"),
         checkpoint_dir=joinpath(dir, "checkpoint"), fields_dir=joinpath(dir, "fields"),
         snapshot_interval=snapshots ? 1 : 0, snapshot_window=snapshots ? (t0, tF) : nothing,
+        snapshot_eltype=D == 3 ? Float32 : sp.exportp.snapshot_eltype,
         # export_field is not recomputed from name_tags by the keyword constructor
         name_tags, fieldexport, export_field=true, surface_format=:hdf5)
     u_in = sp.physicalp.u_in
@@ -234,7 +237,7 @@ function PrimalHistory(fields_dir::AbstractString, problem, simcase::Airfoil; wa
     length(series) == length(t0+dt:dt:tF) && isapprox(series.times, times; rtol=0, atol=1e-9 * max(1.0, abs(tF))) ||
         error("the snapshots in $fields_dir are not at every time step from t0 + dt to tF")
     u0, p0 = if isempty(warm_start)
-        interpolate(VectorValue(physical_params(simcase).u_in...), problem.U(t0)), interpolate(0.0, problem.P(t0))
+        interpolate(boundary_vector(physical_params(simcase).u_in, space_dim(simcase)), problem.U(t0)), interpolate(0.0, problem.P(t0))
     else
         read_fields(warm_start, problem; which=:final, t=t0)
     end
