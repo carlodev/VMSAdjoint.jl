@@ -28,6 +28,7 @@ export global_sum, global_max, global_min, global_any
 export bcast_main
 export on_main
 export on_main_only
+export quiet_off_main
 
 "Initialize MPI if it is not yet (MPI.jl's `MPI.Init`)."
 init_mpi() = (MPI.Initialized() || MPI.Init(); nothing)
@@ -156,5 +157,20 @@ Collective. Run `f()` on MAIN only (file I/O, Gmsh) and return its result on eve
 [`on_main_only`](@ref).
 """
 on_main(f) = bcast_main(on_main_only(f))
+
+"""
+    quiet_off_main(f) -> f()
+
+Run `f()` with the logging (`@info`, `@warn`) and the standard output of every rank but MAIN discarded, and
+return its result. For code of another package that prints on every rank, as SegregatedVMSSolver's `solve_case`
+does: its own `solve` silences the other ranks, but VA calls `setup_case` and `solve_case` directly. Errors are
+exceptions, not prints: they still propagate. Not collective.
+"""
+function quiet_off_main(f)
+    i_am_main_rank() && return f()
+    return Base.CoreLogging.with_logger(Base.CoreLogging.NullLogger()) do
+        redirect_stdout(f, devnull)
+    end
+end
 
 end

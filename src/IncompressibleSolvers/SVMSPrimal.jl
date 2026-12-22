@@ -175,8 +175,11 @@ function svms_primal(fields::Function, am::AirfoilModel, simcase::Airfoil, mode:
     parts = va_parts()
     case = svms_case(simcase, model; dir, warm_start, snapshots=mode === :unsteady)
     # SVMS's distribute(LinearIndices((nparts,))): VA's parts, those of the model
-    problem = setup_case(case, _ -> parts)
-    uh, ph = fields(problem, case)
+    # SVMS's own `solve` mutes the other ranks; VA calls setup_case and solve_case directly, so it does
+    problem, (uh, ph) = quiet_off_main() do
+        problem = setup_case(case, _ -> parts)
+        problem, fields(problem, case)
+    end
     fields_dir = export_params(case).fields_dir
     history = mode === :unsteady ? PrimalHistory(fields_dir, problem, simcase; warm_start) : nothing
     return (; uh, ph, fields_dir, history)
