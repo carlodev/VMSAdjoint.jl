@@ -96,7 +96,8 @@ function figure_case(mode::Symbol=:steady)
         SimulationParameters(time_parameters(mode), physicalp,
             SolverParameters(θ=1.0, matrix_freq_update=4, petsc_options=svms_petsc_options()),
             ExportParameters(vtu_interval=0, printinitial=false, printmodel=false, name_tags=["airfoil"],
-                fieldexport=[["uh", "ph"]])),
+                fieldexport=[["uh", "ph"]]),
+            InitialParameters(u0=[1.0, 0.0, 0.0])),   # the free stream, not at rest
         StabilizedProblem(VMS(2)))
     return (; rbfd, case, control_px)
 end

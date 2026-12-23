@@ -9,6 +9,7 @@ using VMSAdjoint.Interfaces
 using VMSAdjoint.ParametersAdj
 using SegregatedVMSSolver: WallForce
 using SegregatedVMSSolver: setup_case, solve_case, FieldSeries, read_fields, read_fields_info
+using SegregatedVMSSolver.CreateProblem: create_initial_conditions
 using SegregatedVMSSolver.Equations: has_reynolds_stress
 # SVMS's PETSc setup: the in-place update of the matrix, its solve, the destruction of PETSc objects
 using SegregatedVMSSolver.SolverOptions: VMSPETScNS, create_PETSc_setup, destroy_petsc_objects

@@ -83,7 +83,7 @@ function march_case(T)
     timep = TimeParameters(dt=time_params(case).dt, tF=T, time_window=(T / 2, T))
     solverp = SolverParameters(sp.solverp; petsc_options=replace(svms_petsc_options(),
         r"_pc_asm_overlap \d+" => "_pc_asm_overlap $SVMS_OVERLAP"))
-    return (; rbfd, case=Airfoil(case.meshp, SimulationParameters(timep, sp.physicalp, solverp, sp.exportp), case.sprob))
+    return (; rbfd, case=Airfoil(case.meshp, SimulationParameters(timep, sp.physicalp, solverp, sp.exportp, sp.intialp), case.sprob))
 end
 
 function timed(f)

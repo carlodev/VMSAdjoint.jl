@@ -112,7 +112,11 @@ exportp = ExportParameters(vtu_interval=1, printinitial=true,printmodel=true,nam
 # does, every matrix_freq_update steps. So is θ, unless AdjointSolverParameters sets another
 solverp = SolverParameters(θ=1.0, matrix_freq_update=4, petsc_options=svms_petsc_options())
 
-simparams = SimulationParameters(timep,physicalp,solverp,exportp)
+# The primal starts as it would in SegregatedVMSSolver: at rest, unless InitialParameters
+# says otherwise. Here, from the free stream in the whole domain
+initialp = InitialParameters(u0=[uin; 0.0])
+
+simparams = SimulationParameters(timep,physicalp,solverp,exportp,initialp)
 
 airfoil_case = Airfoil(meshp,simparams,sprob)
 ```

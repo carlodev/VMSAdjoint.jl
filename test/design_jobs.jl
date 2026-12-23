@@ -35,7 +35,8 @@ coarse_case(timep; Re=1000) = Airfoil(MeshParameters((1, 1), 2, meshinfo),
     SimulationParameters(timep, PhysicalParameters(Re=Re, u_in=[1.0, 0.0]),
         SolverParameters(θ=1.0, matrix_freq_update=4, petsc_options=svms_petsc_options()),
         ExportParameters(printinitial=false, printmodel=false, vtu_interval=0, name_tags=["airfoil"],
-            fieldexport=[["uh", "ph"]])),
+            fieldexport=[["uh", "ph"]]),
+        InitialParameters(u0=[1.0, 0.0, 0.0])),   # the free stream, not at rest
     StabilizedProblem(VMS(1)))
 
 J(CDCL) = 8 * CDCL[1]^2 + (CDCL[2] - 1.0)^2

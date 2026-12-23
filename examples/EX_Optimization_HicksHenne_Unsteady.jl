@@ -72,8 +72,8 @@ physicalp = PhysicalParameters(Re=1000, u_in=[1.0, 0.0])
 #   previous one, so only the first design needs all of the start-up;
 # - tF: the adjoint starts from zero at tF and needs a few chords of time to settle before it
 #   enters the window, here 6. Raise tF until the gradient stops changing.
-# t_endramp and ramp_type ramp the inflow velocity up from 0. Leave them out: VMSAdjoint
-# starts from the free stream in the whole domain, not from rest.
+# t_endramp and ramp_type ramp the inflow velocity up from 0. Leave them out here: the case
+# starts from the free stream in the whole domain (InitialParameters below), not from rest.
 # ---------------------------------------------------------------------------
 timep = TimeParameters(t0=0.0, dt=0.05, tF=32.5, time_window=(20.0, 26.4))
 
@@ -104,7 +104,8 @@ exportp = ExportParameters(
     snapshot_eltype=Float64)    # the snapshots the adjoint reads, one per step; Float32: half the disk space
 
 case = Airfoil(MeshParameters((1, 1), 2, meshinfo),
-    SimulationParameters(timep, physicalp, solverp, exportp), sprob)
+    SimulationParameters(timep, physicalp, solverp, exportp,
+        InitialParameters(u0=[1.0, 0.0, 0.0])), sprob)
 
 J(CDCL) = CDCL[1] / CDCL[2]   # of the mean CD and CL
 

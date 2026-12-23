@@ -56,11 +56,12 @@ function steady_case(T)
     (; rbfd, case) = figure_case(:steady)
     sp = case.simulationp
     timep = TimeParameters(dt=time_params(case).dt, tF=T)
-    return (; rbfd, case=Airfoil(case.meshp, SimulationParameters(timep, sp.physicalp, sp.solverp, sp.exportp), case.sprob))
+    return (; rbfd, case=Airfoil(case.meshp, SimulationParameters(timep, sp.physicalp, sp.solverp, sp.exportp, sp.intialp), case.sprob))
 end
 
 with_options(case, opts) = Airfoil(case.meshp, SimulationParameters(case.simulationp.timep, case.simulationp.physicalp,
-    SolverParameters(case.simulationp.solverp; petsc_options=opts), case.simulationp.exportp), case.sprob)
+    SolverParameters(case.simulationp.solverp; petsc_options=opts), case.simulationp.exportp,
+    case.simulationp.intialp), case.sprob)
 
 function timed(f)
     MPI.Barrier(MPI.COMM_WORLD)

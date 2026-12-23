@@ -33,7 +33,8 @@ airfoil_case = Airfoil(MeshParameters((1, 1), 2, meshinfo),
         PhysicalParameters(Re=1000, u_in=[1.0, 0.0]),
         SolverParameters(θ=1.0, matrix_freq_update=4),
         ExportParameters(vtu_interval=0, printinitial=false, printmodel=false,
-            name_tags=["airfoil"], fieldexport=[["uh", "ph"]])),
+            name_tags=["airfoil"], fieldexport=[["uh", "ph"]]),
+        InitialParameters(u0=[1.0, 0.0, 0.0])),   # the free stream, not at rest
     StabilizedProblem(VMS(2)))
 
 J(CDCL) = CDCL[1]   # drag

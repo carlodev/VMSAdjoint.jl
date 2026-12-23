@@ -90,7 +90,8 @@ exportp = ExportParameters(vtu_interval=0, printinitial=false, printmodel=false,
     name_tags=["airfoil"], fieldexport=[["uh", "ph"]])
 
 case = Airfoil(MeshParameters((1, 1), 2, meshinfo),
-    SimulationParameters(timep, physicalp, solverp, exportp), sprob)
+    SimulationParameters(timep, physicalp, solverp, exportp,
+        InitialParameters(u0=[1.0, 0.0, 0.0])), sprob)
 
 # ---------------------------------------------------------------------------
 # Objective of [CD, CL]: the drag, with a quadratic penalty on the distance from the

@@ -47,12 +47,13 @@ svms_petsc_options() =
 The SVMS case of a design: `simcase` on the distributed model `dmodel`
 (`GivenModel`, one part per MPI process), with every output of SVMS in the folder `dir`: the field files in
 `dir/fields`, the logs, the `.vtu` files, the surface export and the checkpoints
-in their own subfolders. The time, physical, turbulence and solver parameters and
-the stabilization are those of `simcase`.
+in their own subfolders. The time, physical, turbulence, solver and initial
+parameters and the stabilization are those of `simcase`: the primal is the one SVMS
+would run for this case.
 
-- `warm_start`: the field files of the previous design, on the same partition
-  (`InitialParameters(fields = warm_start)`). Empty: the run starts from the free
-  stream `u_in` everywhere but the walls, as VA's own primal did.
+- `warm_start`: the field files of the previous design, on the same partition: the run
+  starts from their final fields (`InitialParameters(fields = warm_start)`). Empty:
+  it starts as the case's `InitialParameters` say (SVMS's default: at rest).
 - `snapshots`: a snapshot of the fields at every time step from `t0` to `tF`, for
   the unsteady adjoint. In 3D they are stored in single precision (`Float32`), half
   the size (owner, 2026-12-22); in 2D, as the case's `snapshot_eltype` says. The
@@ -76,9 +77,7 @@ function svms_case(simcase::Airfoil, dmodel; dir::AbstractString, warm_start::Ab
         snapshot_eltype=D == 3 ? Float32 : sp.exportp.snapshot_eltype,
         # export_field is not recomputed from name_tags by the keyword constructor
         name_tags, fieldexport, export_field=true, surface_format=:hdf5)
-    u_in = sp.physicalp.u_in
-    initialp = isempty(warm_start) ? InitialParameters(u0=[u_in; zeros(3 - length(u_in))]) :
-               InitialParameters(fields=String(warm_start))
+    initialp = isempty(warm_start) ? initial_params(simcase) : InitialParameters(fields=String(warm_start))
     meshp = MeshParameters(length(local_views(dmodel)), D, GivenModel(dmodel))
     simulationp = SimulationParameters(sp.timep, sp.physicalp, sp.turbulencep, sp.solverp, exportp, initialp)
     return Airfoil(meshp, simulationp, simcase.sprob)
@@ -184,7 +183,8 @@ function svms_primal(fields::Function, am::AirfoilModel, simcase::Airfoil, mode:
         problem, fields(problem, case)
     end
     fields_dir = export_params(case).fields_dir
-    history = mode === :unsteady ? PrimalHistory(fields_dir, problem, simcase; warm_start) : nothing
+    # `case`, not `simcase`: it writes the initial state under `dir`, as the run does
+    history = mode === :unsteady ? PrimalHistory(fields_dir, problem, case; warm_start) : nothing
     return (; uh, ph, fields_dir, history)
 end
 
@@ -217,8 +217,8 @@ end
 The velocity and the pressure of an unsteady SVMS run at every time step
 `t0:dt:tF`, for the unsteady adjoint: `h[j]` (collective) is `(uh, ph)` at
 `t0 + (j - 1)·dt`, on SVMS's spaces of `problem`, read when asked for. `h[1]` is the
-initial state: the free stream and a zero pressure, or the final fields of
-`warm_start`; `h[j]`, `j ≥ 2`, is SVMS's snapshot `j - 1` (`FieldSeries`), from its
+initial state: the one SVMS starts from, by the `InitialParameters` of `simcase`, or
+the final fields of `warm_start`; `h[j]`, `j ≥ 2`, is SVMS's snapshot `j - 1` (`FieldSeries`), from its
 per-rank files. `length(h)` time steps. Nothing is kept in memory but the initial
 state: the adjoint reads a snapshot per step and drops it.
 
@@ -237,7 +237,9 @@ function PrimalHistory(fields_dir::AbstractString, problem, simcase::Airfoil; wa
     length(series) == length(t0+dt:dt:tF) && isapprox(series.times, times; rtol=0, atol=1e-9 * max(1.0, abs(tF))) ||
         error("the snapshots in $fields_dir are not at every time step from t0 + dt to tF")
     u0, p0 = if isempty(warm_start)
-        interpolate(boundary_vector(physical_params(simcase).u_in, space_dim(simcase)), problem.U(t0)), interpolate(0.0, problem.P(t0))
+        # SVMS's own initial state, on the spaces at t0 (it takes them from the problem)
+        problem.Utn, problem.Ptn = problem.U(t0), problem.P(t0)
+        quiet_off_main(() -> create_initial_conditions(simcase, problem))
     else
         read_fields(warm_start, problem; which=:final, t=t0)
     end

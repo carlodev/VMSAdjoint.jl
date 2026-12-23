@@ -67,7 +67,8 @@ thick_penalty = ThickPenalty()   # zero on a 12 % thick airfoil
 # of the airfoil per design parameter, of AirfoilTools' surface velocity
 # ---------------------------------------------------------------------------
 case = Airfoil(MeshParameters((1, 1), 2, meshinfo),
-    SimulationParameters(timep, physicalp, solverp, exportp), sprob)
+    SimulationParameters(timep, physicalp, solverp, exportp,
+        InitialParameters(u0=[1.0, 0.0, 0.0])), sprob)
 am = AirfoilModel(rbfd, case)   # meshed with AirfoilGmsh, in meshinfo.folder
 
 primal = solve_primal(am, case, timesol[1]; primal= :svms, dir="primal_"*"structured_quad")

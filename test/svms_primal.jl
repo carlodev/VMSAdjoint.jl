@@ -33,7 +33,8 @@ coarse_case(timep) = Airfoil(MeshParameters((1, 1), 2, meshinfo),
     SimulationParameters(timep, PhysicalParameters(Re=1000, u_in=[1.0, 0.0]),
         SolverParameters(θ=1.0, matrix_freq_update=4, petsc_options=svms_petsc_options()),
         ExportParameters(printinitial=false, printmodel=false, vtu_interval=0, name_tags=["airfoil"],
-            fieldexport=[["uh", "ph"]])),
+            fieldexport=[["uh", "ph"]]),
+        InitialParameters(u0=[1.0, 0.0, 0.0])),   # the free stream, not at rest
     StabilizedProblem(VMS(1)))
 
 "This rank's own free values of the FE function `f` (all of them on one process)."
@@ -67,6 +68,17 @@ cd(mktempdir()) do
         @test boundary_error(model, primal.uh, zero_u, "airfoil") < 1e-24
         _, CDCL = obj_fun(am, steady, primal.uh, primal.ph, ThickPenalty(active=false), first)
         @test CDCL[1] > 0
+    end
+
+    @testset "the case's InitialParameters, as in SVMS: at rest by default" begin
+        base = coarse_case(TimeParameters(dt=0.05, tF=0.1, time_window=(0.05, 0.1)))
+        sp = base.simulationp
+        rest = Airfoil(base.meshp, SimulationParameters(sp.timep, sp.physicalp, sp.solverp, sp.exportp), base.sprob)
+        run = with_petsc(solverp; stage="the SVMS run from rest") do
+            solve_svms_primal(am, rest, :unsteady; dir=joinpath(pwd(), "rest"))
+        end
+        u0, p0 = run.history[1]   # the state the unsteady adjoint takes at t0
+        @test all(iszero, own(u0)) && all(iszero, own(p0))
     end
 
     @testset "warm-started unsteady run and its snapshots" begin

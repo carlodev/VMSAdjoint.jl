@@ -48,7 +48,8 @@ exportp = ExportParameters(printinitial=false, printmodel=false, name_tags=["air
     fieldexport=[["uh", "ph"]])
 
 airfoil_case = Airfoil(MeshParameters((1, 1), 2, meshinfo),
-    SimulationParameters(timep, physicalp, solverp, exportp),
+    SimulationParameters(timep, physicalp, solverp, exportp,
+        InitialParameters(u0=[1.0, 0.0, 0.0])),
     StabilizedProblem(VMS(1)))
 
 # Objective: small drag and CL = 1. The adjoint boundary value is -dJ/d[CD, CL].
