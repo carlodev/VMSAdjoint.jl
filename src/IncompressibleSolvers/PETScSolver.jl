@@ -143,13 +143,24 @@ Algebra.symbolic_setup(s::CoupledPETScSolver, ::AbstractMatrix) = CoupledPETScSS
 
 function Algebra.numerical_setup(ss::CoupledPETScSS, A::AbstractMatrix)
     s = ss.solver
+    s.setups += 1
     if isnothing(s.setup)
         s.setup = create_PETSc_setup(A, petsc_ksp_setup(PETSC_PREFIX, s.field_split))
     else
+        update_matrix!(s, A)
+    end
+    return s.setup
+end
+
+# SVMS's update of the PETSc matrix and KSP. SVMS prints an unlabelled `@time` of its
+# copy there, on every rank: it is discarded, and MAIN says what was done.
+function update_matrix!(s::CoupledPETScSolver, A::AbstractMatrix)
+    seconds = @elapsed redirect_stdout(devnull) do
         numerical_setup!(s.setup, A)
     end
-    s.setups += 1
-    return s.setup
+    @info_main "Coupled system, matrix $(s.setups): new values copied into the PETSc matrix and KSP set up " *
+               "in $(round(seconds, digits=2))s ($(num_ranks()) MPI processes)"
+    return s
 end
 
 """
